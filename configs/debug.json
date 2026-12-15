@@ -1,0 +1,52 @@
+{
+  "model": {
+    "vocab_size": 512,
+    "d_model": 128,
+    "n_layers": 2,
+    "n_heads": 4,
+    "max_seq_len": 128,
+    "rope_theta": 10000.0,
+    "norm_eps": 1e-06,
+    "tie_embeddings": true,
+    "dropout": 0.0,
+    "n_experts": 8,
+    "n_zero_experts": 4,
+    "top_k": 2,
+    "n_shared_experts": 1,
+    "expert_hidden": 128,
+    "target_zero_ratio": 0.25,
+    "bias_update_rate": 0.001,
+    "zero_bias_update_rate": 0.001
+  },
+  "train": {
+    "data_dir": "data/tokens",
+    "tokenizer_path": "tokenizer/esiak_bpe32k.model",
+    "out_dir": "checkpoints/debug",
+    "micro_batch_size": 4,
+    "grad_accum_steps": 2,
+    "seq_len": 128,
+    "max_steps": 50,
+    "warmup_steps": 5,
+    "min_lr_ratio": 0.1,
+    "muon_lr": 0.02,
+    "muon_momentum": 0.95,
+    "muon_weight_decay": 0.0,
+    "muon_ns_steps": 5,
+    "adamw_lr": 0.003,
+    "adamw_betas": [
+      0.9,
+      0.95
+    ],
+    "adamw_eps": 1e-08,
+    "adamw_weight_decay": 0.0,
+    "grad_clip": 1.0,
+    "dtype": "bfloat16",
+    "compile": false,
+    "log_interval": 5,
+    "eval_interval": 25,
+    "eval_steps": 2,
+    "save_interval": 25,
+    "seed": 1337,
+    "resume": true
+  }
+}
