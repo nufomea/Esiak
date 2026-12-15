@@ -25,13 +25,23 @@ class ModelConfig:
     n_experts: int = 8            # 실제(연산하는) 라우팅 전문가 수
     n_zero_experts: int = 4       # 출력이 0인 zero expert 슬롯 수 (>= top_k 이면 실제 전문가 0개 선택 가능)
     top_k: int = 2                # 토큰당 선택하는 슬롯 수 (실제 + zero)
-    n_shared_experts: int = 1     # 항상 활성화되는 공유 전문가 수
+    n_shared_experts: int = 1     # 항상 활성화되는 공유 전문가 수 (use_memory=True 이면 무시: 기억 신경망이 공유 전문가)
     expert_hidden: int = 384      # 각 전문가 SwiGLU 은닉 차원
     # zero expert 목표 선택 비율 (top_k 슬롯 중 zero 로 가는 비율). None 이면 zero bias 고정(라우터가 자유롭게 학습).
     # 0.25, top_k=2 -> 토큰당 평균 실제 전문가 1.5개
     target_zero_ratio: float | None = 0.25
     bias_update_rate: float = 1e-3       # 실제 전문가 균형 bias 갱신 속도 (gamma)
     zero_bias_update_rate: float = 1e-3  # zero expert bias 갱신 속도
+
+    # ---- 기억 신경망 (TTT): MoE 의 공유 전문가 자리에 들어가는 SwiGLU, 추론 중에도 학습 ----
+    use_memory: bool = True
+    memory_hidden: int = 384             # 기억 신경망 SwiGLU 은닉 차원
+    memory_chunk_len: int = 256          # 기록 단위 청크 길이 (청크마다 기억을 갱신, RNN 처럼)
+    memory_steps_per_chunk: int = 1      # 청크당 Adam 갱신 횟수
+    memory_lr: float = 1e-3              # 기억 전용 Adam 학습률
+    memory_betas: tuple[float, float] = (0.9, 0.999)
+    memory_eps: float = 1e-8
+    memory_weight_decay: float = 0.0     # >0 이면 갱신마다 Δ 를 초기값 쪽으로 감쇠 (망각)
 
     @property
     def head_dim(self) -> int:
@@ -49,7 +59,12 @@ class TrainConfig:
     # 배치
     micro_batch_size: int = 16
     grad_accum_steps: int = 4
-    seq_len: int = 1024
+    seq_len: int = 512           # 목표(정답) 구간 길이 = 읽기 단계 어텐션 범위
+
+    # 기억 과제: 기억에 쓸 청크 수, 그중 방해 문서 청크의 최소 수
+    n_write_chunks: int = 4      # 기록 청크 수 (x memory_chunk_len 토큰)
+    min_distractor_chunks: int = 1
+    min_target_len: int = 128    # 같은 문서의 앞부분을 기억에 쓰려면 목표 구간이 이만큼은 남아야 함
 
     # 스케줄
     max_steps: int = 20000
@@ -94,7 +109,10 @@ class Config:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
-        m = ModelConfig(**d.get("model", {}))
+        m = dict(d.get("model", {}))
+        if "memory_betas" in m:
+            m["memory_betas"] = tuple(m["memory_betas"])
+        m = ModelConfig(**m)
         t = d.get("train", {})
         if "adamw_betas" in t:
             t = {**t, "adamw_betas": tuple(t["adamw_betas"])}

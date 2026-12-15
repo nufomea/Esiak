@@ -5,7 +5,7 @@
 * 라우팅 슬롯 = 실제 전문가 E 개 + zero expert Z 개.  각 토큰은 top-k 슬롯을 선택한다.
   zero expert 는 출력이 0 이므로(연산 없음), zero 가 뽑힌 수만큼 실제 연산 전문가 수가 줄어든다.
   Z >= k 이면 토큰당 실제 전문가를 0 ~ k 개까지 활성화할 수 있다.
-* 공유 전문가(shared expert)는 항상 활성화된다.
+* 공유 전문가(shared expert)는 항상 활성화된다.  use_memory=True 이면 기억 신경망(memory.py)이 그 역할을 한다.
 * 점수: sigmoid(router logits).  선택에는 `점수 + bias` 를, 게이트 가중치에는 bias 없는 점수를
   선택된 k 개(zero 포함) 안에서 정규화하여 사용한다 (DeepSeek-V3 방식).
 * 균형 조정 (로스 없음, optimizer step 이후 `update_bias()` 호출):
@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from ..config import ModelConfig
 from .layers import SwiGLU
+from .memory import MemoryNet
 
 
 class ZeroExpertRouter(nn.Module):
@@ -109,11 +110,16 @@ class MoE(nn.Module):
         self.n_experts = cfg.n_experts
         self.router = ZeroExpertRouter(cfg)
         self.experts = nn.ModuleList(SwiGLU(cfg.d_model, cfg.expert_hidden) for _ in range(cfg.n_experts))
+        # 공유 전문가: use_memory 이면 기억 신경망(TTT), 아니면 일반 SwiGLU
+        self.memory = MemoryNet(cfg.d_model, cfg.memory_hidden, cfg.n_layers) if cfg.use_memory else None
         self.shared = (
-            SwiGLU(cfg.d_model, cfg.expert_hidden * cfg.n_shared_experts) if cfg.n_shared_experts > 0 else None
+            SwiGLU(cfg.d_model, cfg.expert_hidden * cfg.n_shared_experts)
+            if (not cfg.use_memory and cfg.n_shared_experts > 0) else None
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, memory_delta: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
+        """x: (B, T, D).  memory_delta: 이 레이어 기억의 시퀀스별 Δ (B, ...) 또는 None(기본값 W0)."""
+        mem_out = self.memory(x, memory_delta) if self.memory is not None else None
         shape = x.shape
         x = x.reshape(-1, shape[-1])
         topk_idx, topk_weight = self.router(x)
@@ -129,4 +135,7 @@ class MoE(nn.Module):
 
         if self.shared is not None:
             out = out + self.shared(x).to(out.dtype)
-        return out.view(shape)
+        out = out.view(shape)
+        if mem_out is not None:
+            out = out + mem_out.to(out.dtype)
+        return out

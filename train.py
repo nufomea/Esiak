@@ -19,7 +19,7 @@ from contextlib import nullcontext
 import torch
 
 from esiak.config import Config, ModelConfig, TrainConfig
-from esiak.data import TokenShardDataset
+from esiak.data import MemoryTaskDataset, TokenShardDataset
 from esiak.model import Transformer
 from esiak.optim import build_optimizer, lr_scale
 
@@ -72,17 +72,47 @@ def resolve_dtype(name: str, device_type: str) -> torch.dtype:
     return dtype
 
 
+def memory_forward(model, raw_model, batch, ctx):
+    """기억 과제 한 배치: (1) 새 세션 기억에 청크를 순서대로 기록 (2) 기억 프리즈 후 목표 구간 예측."""
+    write, x, y, _ = batch
+    state = raw_model.init_memory_state(x.shape[0])
+    with ctx:
+        for i in range(write.shape[1]):
+            raw_model.memory_write(state, write[:, i])
+        _, loss = model(x, y, memory=state)
+    return loss, state
+
+
+def get_batch(data, cfg: TrainConfig, device, use_memory: bool):
+    if use_memory:
+        return data.get_memory_batch(cfg.micro_batch_size, device)
+    return data.get_batch(cfg.micro_batch_size, device)
+
+
 @torch.no_grad()
-def evaluate(model, data: TokenShardDataset, cfg: TrainConfig, ctx, device) -> float:
+def evaluate(model, raw_model, data, cfg: TrainConfig, ctx, device, use_memory: bool) -> dict[str, float]:
+    """val loss.  기억 모델이면 같은 배치에서 '기억 사용' 과 '기억 없음(기본값 W0)' 을 비교한다."""
     model.eval()
-    losses = []
+    mem, nomem = [], []
     for _ in range(cfg.eval_steps):
-        x, y = data.get_batch(cfg.micro_batch_size, device)
+        batch = get_batch(data, cfg, device, use_memory)
+        if use_memory:
+            loss, _ = memory_forward(model, raw_model, batch, ctx)
+            mem.append(loss.item())
+            x, y = batch[1], batch[2]
+        else:
+            x, y = batch
         with ctx:
             _, loss = model(x, y)
-        losses.append(loss.item())
+        nomem.append(loss.item())
     model.train()
-    return sum(losses) / len(losses)
+    out = {"val_nomem": sum(nomem) / len(nomem)}
+    if mem:
+        out["val"] = sum(mem) / len(mem)
+        out["mem_gain"] = out["val_nomem"] - out["val"]
+    else:
+        out["val"] = out["val_nomem"]
+    return out
 
 
 def save_checkpoint(path: str, raw_model, opt, scaler, step: int, cfg: Config, best_val: float) -> None:
@@ -125,8 +155,16 @@ def main() -> None:
             print(f"[info] vocab_size {mc.vocab_size} -> {meta['vocab_size']} (데이터 meta.json 기준)")
             mc.vocab_size = meta["vocab_size"]
 
-    train_data = TokenShardDataset(tc.data_dir, "train", tc.seq_len, seed=tc.seed)
-    val_data = TokenShardDataset(tc.data_dir, "val", tc.seq_len, seed=tc.seed + 1)
+    use_memory = mc.use_memory
+    if use_memory:
+        bos_id = meta["bos_id"] if os.path.exists(meta_path) else 2
+        mk = lambda split, seed: MemoryTaskDataset(  # noqa: E731
+            tc.data_dir, split, tc.seq_len, mc.memory_chunk_len, tc.n_write_chunks,
+            tc.min_distractor_chunks, tc.min_target_len, bos_id=bos_id, seed=seed)
+        train_data, val_data = mk("train", tc.seed), mk("val", tc.seed + 1)
+    else:
+        train_data = TokenShardDataset(tc.data_dir, "train", tc.seq_len, seed=tc.seed)
+        val_data = TokenShardDataset(tc.data_dir, "val", tc.seq_len, seed=tc.seed + 1)
 
     model = Transformer(mc).to(device)
     opt = build_optimizer(model, tc, device_type)
@@ -148,10 +186,13 @@ def main() -> None:
         model = torch.compile(model)
 
     n = raw_model.num_params()
-    tokens_per_step = tc.micro_batch_size * tc.grad_accum_steps * tc.seq_len
+    tokens_per_step = tc.micro_batch_size * tc.grad_accum_steps * tc.seq_len  # 목표(읽기) 토큰 기준
     print(f"[model] total {n['total']/1e6:.1f}M | active {n['active_min']/1e6:.1f}M~{n['active_max']/1e6:.1f}M")
     print(f"[data] train {train_data.num_tokens/1e6:.1f}M tok | val {val_data.num_tokens/1e6:.1f}M tok "
           f"| {tokens_per_step:,} tok/step | device={device} dtype={dtype}")
+    if use_memory:
+        print(f"[memory] 기록 {tc.n_write_chunks} 청크 x {mc.memory_chunk_len} 토큰 (방해 청크 >= {tc.min_distractor_chunks})"
+              f" | 기억 Adam lr {mc.memory_lr} x {mc.memory_steps_per_chunk} step/청크")
 
     model.train()
     t0 = time.time()
@@ -159,12 +200,20 @@ def main() -> None:
         scale = lr_scale(step, tc.warmup_steps, tc.max_steps, tc.min_lr_ratio)
         opt.set_lr_scale(scale)
 
-        loss_accum = 0.0
+        loss_accum, write_first, write_last, ctx_frac = 0.0, 0.0, 0.0, 0.0
         for _ in range(tc.grad_accum_steps):
-            x, y = train_data.get_batch(tc.micro_batch_size, device)
-            with ctx:
-                _, loss = model(x, y)
-                loss = loss / tc.grad_accum_steps
+            batch = get_batch(train_data, tc, device, use_memory)
+            if use_memory:
+                loss, state = memory_forward(model, raw_model, batch, ctx)
+                if state.write_losses:
+                    write_first += state.write_losses[0] / tc.grad_accum_steps
+                    write_last += state.write_losses[-1] / tc.grad_accum_steps
+                ctx_frac += (batch[3] > 0).float().mean().item() / tc.grad_accum_steps
+            else:
+                x, y = batch
+                with ctx:
+                    _, loss = model(x, y)
+            loss = loss / tc.grad_accum_steps
             loss_accum += loss.item()
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -198,15 +247,20 @@ def main() -> None:
                 f"| lr muon {lrs['muon']:.2e} adamw {lrs['adamw']:.2e} | {tok_s/1e3:.1f}k tok/s "
                 f"| experts/tok {moe_stats.get('active_experts', float('nan')):.2f} "
                 f"zero {moe_stats.get('zero_ratio', float('nan')):.2f} "
-                f"maxload {moe_stats.get('max_load_ratio', float('nan')):.2f}",
+                f"maxload {moe_stats.get('max_load_ratio', float('nan')):.2f}"
+                + (f" | write {write_first:.2f}->{write_last:.2f} ctx {ctx_frac:.2f}" if use_memory else ""),
                 flush=True,
             )
             if not math.isfinite(loss_accum):
                 raise RuntimeError("loss 가 발산했습니다 (NaN/Inf).")
 
         if step % tc.eval_interval == 0 or step == tc.max_steps:
-            val = evaluate(model, val_data, tc, ctx, device)
-            print(f"[eval] step {step} | val loss {val:.4f} | ppl {math.exp(min(val, 20)):.2f}", flush=True)
+            ev = evaluate(model, raw_model, val_data, tc, ctx, device, use_memory)
+            val = ev["val"]
+            msg = f"[eval] step {step} | val loss {val:.4f} | ppl {math.exp(min(val, 20)):.2f}"
+            if use_memory:
+                msg += f" | 기억 없음 {ev['val_nomem']:.4f} | 기억 이득 {ev['mem_gain']:+.4f}"
+            print(msg, flush=True)
             if val < best_val:
                 best_val = val
                 torch.save({"model": raw_model.state_dict(), "config": cfg.to_dict(), "step": step},
