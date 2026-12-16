@@ -9,7 +9,8 @@ from esiak.optim import build_optimizer, lr_scale, split_params, zeropower_via_n
 
 def tiny_cfg(**kw) -> ModelConfig:
     base = dict(vocab_size=256, d_model=64, n_layers=2, n_heads=4, max_seq_len=64,
-                n_experts=4, n_zero_experts=2, top_k=2, expert_hidden=64)
+                n_experts=4, n_zero_experts=2, top_k=2, expert_hidden=64, memory_hidden=64,
+                memory_chunk_len=16, memory_lr=1e-2)
     base.update(kw)
     return ModelConfig(**base)
 
@@ -50,11 +51,20 @@ def test_tied_embeddings():
 
 def test_all_zero_experts_gives_shared_only():
     torch.manual_seed(0)
-    cfg = tiny_cfg(n_zero_experts=2, top_k=2)
+    cfg = tiny_cfg(n_zero_experts=2, top_k=2, use_memory=False)
     moe = MoE(cfg).eval()
     moe.router.zero_bias.fill_(100.0)  # 강제로 zero expert 만 선택
-    x = torch.randn(5, 64)
+    x = torch.randn(1, 5, 64)
     assert torch.allclose(moe(x), moe.shared(x), atol=1e-6)
+
+
+def test_all_zero_experts_gives_memory_only():
+    torch.manual_seed(0)
+    moe = MoE(tiny_cfg()).eval()
+    assert moe.shared is None and moe.memory is not None
+    moe.router.zero_bias.fill_(100.0)
+    x = torch.randn(1, 5, 64)
+    assert torch.allclose(moe(x), moe.memory(x), atol=1e-6)
 
 
 def test_variable_number_of_active_experts():

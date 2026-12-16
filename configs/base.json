@@ -16,7 +16,18 @@
     "expert_hidden": 384,
     "target_zero_ratio": 0.25,
     "bias_update_rate": 0.001,
-    "zero_bias_update_rate": 0.001
+    "zero_bias_update_rate": 0.001,
+    "use_memory": true,
+    "memory_hidden": 384,
+    "memory_chunk_len": 256,
+    "memory_steps_per_chunk": 1,
+    "memory_lr": 0.001,
+    "memory_betas": [
+      0.9,
+      0.999
+    ],
+    "memory_eps": 1e-08,
+    "memory_weight_decay": 0.0
   },
   "train": {
     "data_dir": "data/tokens",
@@ -24,7 +35,10 @@
     "out_dir": "checkpoints/base",
     "micro_batch_size": 16,
     "grad_accum_steps": 4,
-    "seq_len": 1024,
+    "seq_len": 512,
+    "n_write_chunks": 4,
+    "min_distractor_chunks": 1,
+    "min_target_len": 128,
     "max_steps": 20000,
     "warmup_steps": 1000,
     "min_lr_ratio": 0.1,

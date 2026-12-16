@@ -12,12 +12,17 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 정규화 통계는 fp32 로 계산해 bf16 autocast 에서도 안정적으로 동작하도록 한다.
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (x * self.weight.float()).to(dtype)
+    def forward(self, x: torch.Tensor, detach_weight: bool = False) -> torch.Tensor:
+        w = self.weight.detach() if detach_weight else self.weight
+        return rms_norm(x, w, self.eps)
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # 정규화 통계는 fp32 로 계산해 bf16 autocast 에서도 안정적으로 동작하도록 한다.
+    dtype = x.dtype
+    x = x.float()
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return (x * weight.float()).to(dtype)
 
 
 class RotaryEmbedding(nn.Module):
