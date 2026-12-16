@@ -1,6 +1,6 @@
 """corpus.jsonl (토크나이저 학습과 같은 코퍼스) 를 토큰화해 uint16 샤드(.bin)로 저장한다.
 
-각 문서는 `<bos> 문서 <eos>` 로 이어 붙인다 (<bos> 위치로 문서 경계를 복원해 기억 과제를 만든다).
+각 문서는 `<|시작|> 문서 <|종료|>` 로 이어 붙인다 (<|시작|> 위치로 문서 경계를 복원해 기억 과제를 만든다).
 코퍼스 앞쪽 문서들로 검증 세트(--val_tokens)를 만들고, 나머지는 전부 학습 세트가 된다.
 예)
   python scripts/prepare_data.py --corpus data/corpus.jsonl --out_dir data/tokens
@@ -15,10 +15,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
-import sentencepiece as spm  # noqa: E402
 
 from esiak.data.dataset import write_meta, write_shard  # noqa: E402
 from esiak.data.sources import iter_corpus  # noqa: E402
+from esiak.tokenizer import Tokenizer  # noqa: E402
 
 
 def batched(it, n):
@@ -44,10 +44,10 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     args = ap.parse_args()
 
-    sp = spm.SentencePieceProcessor(model_file=args.tokenizer)
-    vocab = sp.get_piece_size()
+    tok = Tokenizer(args.tokenizer)
+    vocab = tok.vocab_size
     assert vocab <= 65536, "uint16 샤드는 vocab <= 65536 만 지원"
-    bos, eos = sp.bos_id(), sp.eos_id()
+    bos, eos = tok.sos_id, tok.eos_id  # <|시작|>, <|종료|>
     os.makedirs(args.out_dir, exist_ok=True)
 
     val_target = int(args.val_tokens)
@@ -71,7 +71,7 @@ def main() -> None:
     texts = (t for _, t in iter_corpus(args.corpus))
     done = False
     for docs in batched(texts, args.batch_docs):
-        for ids in sp.encode(docs, num_threads=args.threads):
+        for ids in tok.encode_batch(docs, num_threads=args.threads):
             arr = np.asarray([bos] + ids + [eos], dtype=np.uint16)  # 문서는 자르지 않는다
             buf.append(arr)
             buf_len += len(arr)
@@ -89,7 +89,7 @@ def main() -> None:
             break
     flush()
     write_meta(args.out_dir, {"vocab_size": vocab, "dtype": "uint16", "bos_id": bos, "eos_id": eos,
-                              "pad_id": sp.pad_id(), "tokenizer": args.tokenizer, "corpus": args.corpus,
+                              "pad_id": tok.pad_id, "special_ids": tok.special_ids, "tokenizer": args.tokenizer, "corpus": args.corpus,
                               "tokens": totals})
     print(f"done. {totals}")
 

@@ -9,9 +9,9 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
 from .model import Transformer
+from .sampling import generate_with
 
 
 class MemorySession:
@@ -48,17 +48,10 @@ class MemorySession:
 
     @torch.no_grad()
     def generate(self, prompt: torch.Tensor, max_new_tokens: int, temperature: float = 1.0,
-                 top_k: int | None = None, eos_id: int | None = None) -> torch.Tensor:
+                 top_k: int | None = None, top_p: float | None = None, eos_id=None, pad_id: int = 0,
+                 generator: torch.Generator | None = None) -> torch.Tensor:
+        """prompt 를 컨텍스트에 넣고 샘플링한다. 반환: 생성 토큰 (B, n), eos 이후는 pad_id.
+        생성된 토큰도 컨텍스트에 들어가므로 윈도를 넘으면 기억에 기록된다."""
         self.feed(prompt)
-        out = []
-        for _ in range(max_new_tokens):
-            logits = self.next_logits() / max(temperature, 1e-5)
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float("inf")
-            nxt = torch.multinomial(F.softmax(logits.float(), dim=-1), 1)
-            out.append(nxt)
-            self.feed(nxt)
-            if eos_id is not None and bool((nxt == eos_id).all()):
-                break
-        return torch.cat(out, dim=1) if out else prompt[:, :0]
+        return generate_with(self.next_logits, self.feed, self.buffer.shape[0], self.buffer.device, max_new_tokens,
+                             temperature, top_k, top_p, eos_id, pad_id, generator)

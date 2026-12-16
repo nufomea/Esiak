@@ -141,17 +141,10 @@ class Transformer(nn.Module):
         active = total - routed_inactive_per_layer * cfg.n_layers
         return {"total": total, "active_max": active, "active_min": active - expert * cfg.top_k * cfg.n_layers}
 
-    @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                 memory: MemoryState | None = None):
-        """단순 생성 (기억은 읽기만).  추론 중 기억 기록까지 하려면 esiak.inference.MemorySession 을 쓴다."""
-        for _ in range(max_new_tokens):
-            idx_cond = idx[:, -self.cfg.max_seq_len:]
-            logits, _ = self(idx_cond, memory=memory)
-            logits = logits[:, -1, :] / max(temperature, 1e-5)
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float("inf")
-            probs = F.softmax(logits, dim=-1)
-            idx = torch.cat([idx, torch.multinomial(probs, 1)], dim=1)
-        return idx
+                 top_p: float | None = None, eos_id=None, pad_id: int = 0, memory: MemoryState | None = None):
+        """샘플링 생성 (esiak.sampling.generate). 기억은 읽기만 한다.
+        추론 중 기억 기록까지 하려면 esiak.inference.MemorySession 을 쓴다."""
+        from ..sampling import generate
+
+        return generate(self, idx, max_new_tokens, temperature, top_k, top_p, eos_id, pad_id, memory)

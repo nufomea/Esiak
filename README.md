@@ -20,7 +20,8 @@
 | 옵티마이저 | **Muon**: 은닉층 2D 행렬 / **AdamW**: 1D 파라미터(RMSNorm), 임베딩, lm_head, 라우터 |
 | 스케줄러 | 선형 warmup → cosine 감쇠 (`min_lr_ratio` 까지) |
 | 정밀도 | `torch.autocast` bf16 (bf16 미지원 GPU 에서는 fp16 + GradScaler 로 자동 대체) |
-| 토크나이저 | SentencePiece BPE 32k, 한/영 혼합, byte fallback |
+| 토크나이저 | SentencePiece BPE 32k, 한/영 혼합, byte fallback, 특수 토큰 6종 (`<|시작|>`/`<|종료|>` 등) |
+| 샘플링 | temperature, top-k, top-p, 최대 생성 토큰 수, eos_id (`esiak/sampling.py`) |
 | 데이터 | HF Hub: FineWeb-2 `kor_Hang`(한국어) + FineWeb-Edu(영어) = **6:4**, 150만 문서. 토크나이저와 base 학습이 같은 코퍼스 사용 |
 
 기본 설정(`configs/base.json`) 기준 파라미터 수: **전체 92.8M**, 토큰당 활성 **36.1M ~ 50.3M**
@@ -50,6 +51,37 @@ FFN(라우팅 전문가)은 추론을, 기억 신경망은 기억을 담당하�
 - **로그**: 학습 중 `write a->b` (첫/마지막 기록 청크의 기억 모델 로스), `ctx` (문맥 청크가 들어간 샘플 비율),
   평가 시 `기억 없음` (같은 배치를 기본값 W0 로 예측한 로스)과 `기억 이득` (= 기억 없음 − 기억 사용)을 출력합니다.
 
+### 특수 토큰과 출력 템플릿 (`esiak/tokenizer.py`, `esiak/chat_template.py`)
+
+| id | 토큰 | 용도 |
+|---|---|---|
+| 0 / 1 | `<pad>` / `<unk>` | |
+| 2 | `<|시작|>` | **모든 입력의 첫 토큰** (sos) |
+| 3 | `<|종료|>` | **모델 출력의 끝** (eos) |
+| 4 / 5 | `<|구분>` / `<구분|>` | 대화 블록 시작 / 끝 |
+| 6 / 7 | `<|도구>` / `<도구|>` | 도구 블록 시작 / 끝 |
+
+- 모두 SentencePiece **control symbol** 입니다. 웹 문서나 사용자 입력에 같은 문자열이 있어도 특수 토큰이 되지 않고, 코드로만 삽입됩니다.
+- **base 학습 형식**: 문서마다 `<|시작|> 문서 <|종료|>`.
+- **대화 템플릿** (이후 SFT 단계용, base 학습에는 쓰지 않음). `encode_chat()` 으로 인코딩하고 `parse_chat()` 으로 출력을 분해합니다.
+  ```
+  <|시작|><|구분> 사용자
+  안녕하세요? <구분|>
+  <|구분> 인공지능
+  <|도구> 생각
+  1과 1을 더해야 해. <도구|>
+  1+1=2입니다. <구분|>
+  ```
+- 텍스트를 조각내 이어 붙여도 공백이 정확히 보존되도록 `add_dummy_prefix=False` 로 학습합니다.
+
+### 샘플링 (`esiak/sampling.py`)
+
+- `sample_next(logits, temperature, top_k, top_p)`: temperature 가 0 이하이면 greedy 입니다.
+- `generate(model, idx, max_new_tokens, temperature, top_k, top_p, eos_id)`: eos_id 는 정수 또는 목록입니다.
+  eos 가 나온 시퀀스는 이후를 pad 로 채우고, 모두 끝나면 멈춥니다. `Transformer.generate` 와 `MemorySession.generate` 가 이를 씁니다.
+- `generate_text(model, tok, text, ...)`: `<|시작|> text` 로 시작해 `<|종료|>` 에서 멈춥니다.
+- CLI: `python scripts/generate.py --ckpt checkpoints/base/best.pt --prompt "..." --top_k 50 --top_p 0.95 [--session]`
+
 ### Zero Expert MoE 동작 방식 (`esiak/model/moe.py`)
 
 - 라우터는 `실제 전문가 E + zero expert Z` 개의 슬롯에 sigmoid 점수를 매기고 top-k 슬롯을 고릅니다.
@@ -70,10 +102,14 @@ esiak/
   optim/               muon, builder(파라미터 분배, warmup+cosine)
   data/                sources(HF 스트리밍 혼합, corpus.jsonl), dataset(샤드 로더, 기억 과제 샘플러)
   inference.py         MemorySession (추론 중 기억 학습)
+  tokenizer.py         SentencePiece 래퍼, 특수 토큰
+  chat_template.py     대화 템플릿 포맷터/파서 (SFT 용)
+  sampling.py          temperature / top-k / top-p / eos 샘플링, 생성
 scripts/
   download_corpus.py   인터넷 → data/corpus.jsonl (토크나이저·base 학습 공용)
   train_tokenizer.py   corpus.jsonl → SentencePiece BPE
   prepare_data.py      corpus.jsonl → 토큰 샤드(.bin)
+  generate.py          체크포인트에서 텍스트 생성
 configs/               base.json (기본), debug.json (초소형 동작 확인용)
 train.py               사전학습 루프 (grad accumulation, 평가, 체크포인트/재개)
 tests/                 단위 테스트
@@ -103,8 +139,11 @@ from google.colab import drive; drive.mount('/content/drive')
 # 4) 토큰 샤드 생성 (같은 코퍼스 전체, 앞쪽 500만 토큰은 검증용)
 !python scripts/prepare_data.py --corpus data/corpus.jsonl --val_tokens 5e6
 
-# 5) 학습 (체크포인트가 있으면 자동 재개)
+# 5) 학습 (체크포인트가 있으면 자동 재개). 스텝당 유효 배치 = micro_batch_size x grad_accum_steps
 !python train.py --config configs/base.json
+
+# 6) 생성 확인
+!python scripts/generate.py --ckpt checkpoints/base/best.pt --prompt "신경 가소성이란" --top_p 0.95
 # 설정 덮어쓰기 예:  --micro_batch_size 8 --grad_accum_steps 8 --memory_lr 3e-3 --n_write_chunks 6
 #                    --use_memory false  (기억 없이 일반 언어모델로 학습)
 ```
