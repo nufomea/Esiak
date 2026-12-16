@@ -19,6 +19,7 @@ import numpy as np  # noqa: E402
 from esiak.data.dataset import write_meta, write_shard  # noqa: E402
 from esiak.data.sources import iter_corpus  # noqa: E402
 from esiak.tokenizer import Tokenizer  # noqa: E402
+from esiak.utils import ensure_dir  # noqa: E402
 
 
 def batched(it, n):
@@ -48,7 +49,7 @@ def main() -> None:
     vocab = tok.vocab_size
     assert vocab <= 65536, "uint16 샤드는 vocab <= 65536 만 지원"
     bos, eos = tok.sos_id, tok.eos_id  # <|시작|>, <|종료|>
-    os.makedirs(args.out_dir, exist_ok=True)
+    ensure_dir(args.out_dir)
 
     val_target = int(args.val_tokens)
     train_target = int(args.max_train_tokens) or None

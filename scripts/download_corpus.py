@@ -15,6 +15,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from esiak.data.sources import make_sources, mixed_text_stream  # noqa: E402
+from esiak.utils import ensure_dir  # noqa: E402
 
 
 def main() -> None:
@@ -25,7 +26,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
-    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    ensure_dir(os.path.dirname(args.out) or ".")
     done = 0
     if os.path.exists(args.out):
         with open(args.out, encoding="utf-8") as f:

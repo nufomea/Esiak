@@ -120,15 +120,17 @@ tests/                 단위 테스트
 bf16 과 FlashAttention 커널은 **A100 / L4** 런타임에서 동작합니다. T4 는 bf16 을 지원하지 않아 fp16 으로 자동 대체됩니다.
 
 ```bash
-# 1) 코드 + 의존성
-!git clone https://github.com/nufomea/Esiak.git
-%cd Esiak
-!pip install -r requirements.txt
+# 1) 코드 + 의존성 (여러 번 실행해도 안전: 이미 있으면 최신으로 갱신)
+%cd /content
+!test -d Esiak || git clone https://github.com/nufomea/Esiak.git
+%cd /content/Esiak
+!git pull -q
+!pip install -q -r requirements.txt
 
 # (권장) Google Drive 에 데이터/체크포인트 저장 — 런타임이 끊겨도 이어서 학습
 from google.colab import drive; drive.mount('/content/drive')
-!mkdir -p /content/drive/MyDrive/esiak && ln -sfn /content/drive/MyDrive/esiak/data data \
-  && ln -sfn /content/drive/MyDrive/esiak/checkpoints checkpoints && ln -sfn /content/drive/MyDrive/esiak/tokenizer tokenizer
+!mkdir -p /content/drive/MyDrive/esiak/{data,checkpoints,tokenizer}
+!for d in data checkpoints tokenizer; do [ -e "$d" ] && [ ! -L "$d" ] || ln -sfn "/content/drive/MyDrive/esiak/$d" "$d"; done
 
 # 2) 코퍼스 수집 (한국어 6 : 영어 4, 150만 문서, 중단 후 재실행하면 이어서 받음)
 !python scripts/download_corpus.py --num_docs 1500000 --ko_ratio 0.6

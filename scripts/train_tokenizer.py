@@ -17,10 +17,11 @@ import sentencepiece as spm  # noqa: E402
 
 from esiak.data.sources import iter_corpus  # noqa: E402
 from esiak.tokenizer import SPECIAL_TOKENS, Tokenizer, trainer_kwargs  # noqa: E402
+from esiak.utils import ensure_dir  # noqa: E402
 
 
 def corpus_to_lines(corpus: str, out_txt: str, max_docs: int, max_chars: int) -> None:
-    os.makedirs(os.path.dirname(out_txt) or ".", exist_ok=True)
+    ensure_dir(os.path.dirname(out_txt) or ".")
     with open(out_txt, "w", encoding="utf-8") as f:
         for i, (_, text) in enumerate(iter_corpus(corpus)):
             if i >= max_docs:
@@ -46,7 +47,7 @@ def main() -> None:
     print(f"[tokenizer] {args.corpus} → {args.lines_file}")
     corpus_to_lines(args.corpus, args.lines_file, args.max_docs, args.max_chars)
 
-    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    ensure_dir(os.path.dirname(args.out) or ".")
     spm.SentencePieceTrainer.train(
         input=args.lines_file,
         model_prefix=args.out,

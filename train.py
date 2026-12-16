@@ -22,6 +22,7 @@ from esiak.config import Config, ModelConfig, TrainConfig
 from esiak.data import MemoryTaskDataset, TokenShardDataset
 from esiak.model import Transformer
 from esiak.optim import build_optimizer, lr_scale
+from esiak.utils import ensure_dir
 
 
 # ---------------------------------------------------------------------------- 설정
@@ -146,7 +147,7 @@ def main() -> None:
     ctx = nullcontext() if dtype == torch.float32 else torch.autocast(device_type=device_type, dtype=dtype)
     scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
 
-    os.makedirs(tc.out_dir, exist_ok=True)
+    ensure_dir(tc.out_dir)
     meta_path = os.path.join(tc.data_dir, "meta.json")
     if os.path.exists(meta_path):
         with open(meta_path, encoding="utf-8") as f:
