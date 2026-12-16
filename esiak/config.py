@@ -83,7 +83,7 @@ class TrainConfig:
     grad_clip: float = 1.0
 
     # 정밀도 / 성능
-    dtype: str = "bfloat16"  # autocast dtype: bfloat16 | float16 | float32
+    dtype: str = "auto"  # autocast dtype: auto(bf16 지원 시 bf16, 아니면 fp16) | bfloat16 | float16 | float32
     compile: bool = False
 
     # 로깅 / 체크포인트
@@ -93,6 +93,8 @@ class TrainConfig:
     save_interval: int = 1000
     seed: int = 1337
     resume: bool = True
+    # 세션 시간 제한(시간). 0 이면 무제한. 넘으면 체크포인트를 저장하고 정상 종료한다 (Kaggle 12시간 제한 대비).
+    time_limit_hours: float = 0.0
 
 
 @dataclass

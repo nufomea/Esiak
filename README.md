@@ -19,7 +19,7 @@
 | 균형 조정 | 보조 로스 없음. 선택률에 따라 bias 를 갱신 (DeepSeek-V3 방식) |
 | 옵티마이저 | **Muon**: 은닉층 2D 행렬 / **AdamW**: 1D 파라미터(RMSNorm), 임베딩, lm_head, 라우터 |
 | 스케줄러 | 선형 warmup → cosine 감쇠 (`min_lr_ratio` 까지) |
-| 정밀도 | `torch.autocast` bf16 (bf16 미지원 GPU 에서는 fp16 + GradScaler 로 자동 대체) |
+| 정밀도 | `torch.autocast` 자동: bf16 지원 GPU 는 bf16, T4/P100 은 fp16 + GradScaler (기억 기록도 동적 로스 스케일링) |
 | 토크나이저 | SentencePiece BPE 32k, 한/영 혼합, byte fallback, 특수 토큰 6종 (`<|시작|>`/`<|종료|>` 등) |
 | 샘플링 | temperature, top-k, top-p, 최대 생성 토큰 수, eos_id (`esiak/sampling.py`) |
 | 데이터 | HF Hub: FineWeb-2 `kor_Hang`(한국어) + FineWeb-Edu(영어) = **6:4**, 150만 문서. 토크나이저와 base 학습이 같은 코퍼스 사용 |
@@ -110,45 +110,46 @@ scripts/
   train_tokenizer.py   corpus.jsonl → SentencePiece BPE
   prepare_data.py      corpus.jsonl → 토큰 샤드(.bin)
   generate.py          체크포인트에서 텍스트 생성
-configs/               base.json (기본), debug.json (초소형 동작 확인용)
+kaggle/
+  run.py               Kaggle 실행기 (data / train / sample 단계, 체크포인트 자동 이어받기)
+  esiak_kaggle.ipynb   Kaggle 노트북
+configs/               base.json (기본), kaggle.json (Kaggle T4), debug.json (초소형 동작 확인용)
 train.py               사전학습 루프 (grad accumulation, 평가, 체크포인트/재개)
 tests/                 단위 테스트
 ```
 
-## Colab 에서 실행
+## Kaggle 에서 학습
 
-bf16 과 FlashAttention 커널은 **A100 / L4** 런타임에서 동작합니다. T4 는 bf16 을 지원하지 않아 fp16 으로 자동 대체됩니다.
+폰에서도 실행할 수 있도록 Kaggle Notebooks 의 **백그라운드 실행(Save & Run All)** 을 씁니다.
+노트북은 저장소를 받아 `kaggle/run.py` 만 호출하므로, 코드를 고치면 다음 실행 때 자동으로 반영됩니다.
 
-```bash
-# 1) 코드 + 의존성 (여러 번 실행해도 안전: 이미 있으면 최신으로 갱신)
-%cd /content
-!test -d Esiak || git clone https://github.com/nufomea/Esiak.git
-%cd /content/Esiak
-!git pull -q
-!pip install -q -r requirements.txt
+**준비 (처음 한 번)**
+1. Kaggle → **Create → New Notebook** → `File → Import Notebook` 에서 이 저장소의 `kaggle/esiak_kaggle.ipynb` 를 가져옵니다.
+   가져오기가 번거로우면 빈 노트북 셀 하나에 아래만 붙여도 됩니다.
+   ```
+   !test -d /tmp/Esiak || git clone -q https://github.com/nufomea/Esiak.git /tmp/Esiak
+   !git -C /tmp/Esiak pull -q && pip install -q sentencepiece datasets
+   !python /tmp/Esiak/kaggle/run.py --stage train
+   ```
+2. 오른쪽 `Settings` 에서 **Internet: On** 으로 바꿉니다 (계정 전화번호 인증이 필요합니다).
 
-# (권장) Google Drive 에 데이터/체크포인트 저장 — 런타임이 끊겨도 이어서 학습
-from google.colab import drive; drive.mount('/content/drive')
-!mkdir -p /content/drive/MyDrive/esiak/{data,checkpoints,tokenizer}
-!for d in data checkpoints tokenizer; do [ -e "$d" ] && [ ! -L "$d" ] || ln -sfn "/content/drive/MyDrive/esiak/$d" "$d"; done
+**1단계 — 데이터 (`--stage data`, Accelerator: None/CPU)**
+- 코퍼스 150만 문서(한 6 : 영 4) 수집 → 토크나이저 → 토큰 샤드 생성.
+- 끝나면 그 버전의 **Output → New Dataset** 으로 저장합니다 (예: `esiak-data`). 큰 코퍼스 원본은 출력 용량(20GB) 때문에 지웁니다.
 
-# 2) 코퍼스 수집 (한국어 6 : 영어 4, 150만 문서, 중단 후 재실행하면 이어서 받음)
-!python scripts/download_corpus.py --num_docs 1500000 --ko_ratio 0.6
+**2단계 — 학습 (`--stage train`, Accelerator: GPU T4 x2)**
+- **Add Input** 으로 `esiak-data` 를 붙이고 **Save Version → Save & Run All** 로 실행합니다.
+- 11시간(`--hours`)이 되면 체크포인트를 `/kaggle/working/checkpoints` 에 저장하고 정상 종료합니다 (Kaggle 세션은 최대 12시간).
+- **이어서 학습**: 다음 실행 전에 **Add Input → Your Work** 에서 이 노트북의 이전 버전 출력을 붙이면,
+  `/kaggle/input` 에서 step 이 가장 큰 `ckpt.pt` 를 자동으로 찾아 이어서 학습합니다.
 
-# 3) 토크나이저 (같은 코퍼스)
-!python scripts/train_tokenizer.py --corpus data/corpus.jsonl
+**3단계 — 확인 (`--stage sample --prompt "신경 가소성이란"`)**
 
-# 4) 토큰 샤드 생성 (같은 코퍼스 전체, 앞쪽 500만 토큰은 검증용)
-!python scripts/prepare_data.py --corpus data/corpus.jsonl --val_tokens 5e6
-
-# 5) 학습 (체크포인트가 있으면 자동 재개). 스텝당 유효 배치 = micro_batch_size x grad_accum_steps
-!python train.py --config configs/base.json
-
-# 6) 생성 확인
-!python scripts/generate.py --ckpt checkpoints/base/best.pt --prompt "신경 가소성이란" --top_p 0.95
-# 설정 덮어쓰기 예:  --micro_batch_size 8 --grad_accum_steps 8 --memory_lr 3e-3 --n_write_chunks 6
-#                    --use_memory false  (기억 없이 일반 언어모델로 학습)
-```
+**정밀도**: `dtype: auto` 는 bf16 을 지원하는 GPU 에서는 bf16, T4/P100 에서는 **fp16 + GradScaler** 로 학습합니다.
+기억 기록 단계도 fp16 에서 기울기가 사라지지 않도록 별도의 동적 로스 스케일링을 쓰고, 넘침(inf)이 생기면 그 갱신을 건너뜁니다
+(로그의 `mem-scale`, `skip`). 문제가 생기면 `--dtype float32` 로 fp32 학습을 할 수 있습니다 (T4 에서 훨씬 느림).
+Kaggle 설정은 `configs/kaggle.json` (마이크로배치 8 × 누적 8 = 스텝당 64 시퀀스) 입니다. 메모리가 부족하면
+`EXTRA = "--micro_batch_size 4 --grad_accum_steps 16"` 처럼 유효 배치를 유지한 채 줄이세요.
 
 ## 로컬 동작 확인
 

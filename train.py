@@ -64,6 +64,9 @@ def parse_config() -> Config:
 
 # ---------------------------------------------------------------------------- 유틸
 def resolve_dtype(name: str, device_type: str) -> torch.dtype:
+    """auto: bf16 지원 GPU(A100/L4 등)는 bf16, 아니면(T4/P100) fp16 + GradScaler.  CPU 는 bf16 autocast."""
+    if name == "auto":
+        name = "bfloat16" if (device_type != "cuda" or torch.cuda.is_bf16_supported()) else "float16"
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[name]
     if device_type != "cuda":
         return torch.bfloat16 if dtype != torch.float32 else torch.float32  # CPU autocast 는 bf16
@@ -197,6 +200,9 @@ def main() -> None:
 
     model.train()
     t0 = time.time()
+    t_start = time.time()
+    if tc.time_limit_hours > 0:
+        print(f"[time] {tc.time_limit_hours:.2f}시간이 지나면 체크포인트를 저장하고 종료합니다.")
     while step < tc.max_steps:
         scale = lr_scale(step, tc.warmup_steps, tc.max_steps, tc.min_lr_ratio)
         opt.set_lr_scale(scale)
@@ -249,7 +255,9 @@ def main() -> None:
                 f"| experts/tok {moe_stats.get('active_experts', float('nan')):.2f} "
                 f"zero {moe_stats.get('zero_ratio', float('nan')):.2f} "
                 f"maxload {moe_stats.get('max_load_ratio', float('nan')):.2f}"
-                + (f" | write {write_first:.2f}->{write_last:.2f} ctx {ctx_frac:.2f}" if use_memory else ""),
+                + (f" | write {write_first:.2f}->{write_last:.2f} ctx {ctx_frac:.2f}" if use_memory else "")
+                + (f" | mem-scale {raw_model.memory_scaler.scale:.0f} skip {raw_model.memory_scaler.skipped}"
+                   if (use_memory and dtype == torch.float16) else ""),
                 flush=True,
             )
             if not math.isfinite(loss_accum):
@@ -270,7 +278,12 @@ def main() -> None:
         if step % tc.save_interval == 0 or step == tc.max_steps:
             save_checkpoint(ckpt_path, raw_model, opt, scaler, step, cfg, best_val)
 
-    print("training done.")
+        if tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600:
+            save_checkpoint(ckpt_path, raw_model, opt, scaler, step, cfg, best_val)
+            print(f"[time] 시간 제한 도달: step {step} 에서 체크포인트 저장 후 종료합니다. 다음 세션에서 이어서 학습하세요.")
+            break
+    else:
+        print("training done.")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from ..config import ModelConfig
 from .attention import Attention
 from .layers import RMSNorm
-from .memory import MEMORY_KEYS, MemoryAdam, MemoryState
+from .memory import MEMORY_KEYS, MemoryAdam, MemoryGradScaler, MemoryState, fp16_autocast_active
 from .moe import MoE, ZeroExpertRouter
 
 
@@ -47,6 +47,7 @@ class Transformer(nn.Module):
             MemoryAdam(cfg.memory_lr, cfg.memory_betas, cfg.memory_eps, cfg.memory_weight_decay)
             if cfg.use_memory else None
         )
+        self.memory_scaler = MemoryGradScaler()  # fp16 autocast 일 때만 쓰인다
 
     @staticmethod
     def _init_weights(m: nn.Module) -> None:
@@ -92,6 +93,7 @@ class Transformer(nn.Module):
         targets = tokens[:, 1:].reshape(-1)
         lm_w = self.lm_head.weight.detach()
         per_sample = None
+        scaler = self.memory_scaler if fp16_autocast_active(tokens.device.type) else None
         for _ in range(steps):
             leaves = [t.detach().requires_grad_(True) for t in state.tensors()]
             it = iter(leaves)
@@ -104,7 +106,16 @@ class Transformer(nn.Module):
                 tok_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets, reduction="none")
                 per_sample = tok_loss.view(tokens.shape[0], -1).mean(1)
                 # 합의 기울기 = 시퀀스별 로스의 기울기 (각 Δ 는 자기 시퀀스에만 영향)
-                grads = torch.autograd.grad(per_sample.sum(), leaves)
+                total = per_sample.sum()
+                if scaler is not None:
+                    total = total * scaler.scale
+                grads = torch.autograd.grad(total, leaves)
+            if scaler is not None:
+                grads = [g.float() / scaler.scale for g in grads]
+                finite = bool(torch.stack([torch.isfinite(g).all() for g in grads]).all())
+                scaler.update(finite)
+                if not finite:
+                    continue  # 넘침(overflow): 이번 갱신은 건너뛰고 더 작은 scale 로 다음 스텝
             self.memory_optimizer.step(state, list(grads))
         per_sample = per_sample.detach()
         state.write_losses.append(per_sample.mean().item())

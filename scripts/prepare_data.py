@@ -93,6 +93,8 @@ def main() -> None:
                               "pad_id": tok.pad_id, "special_ids": tok.special_ids, "tokenizer": args.tokenizer, "corpus": args.corpus,
                               "tokens": totals})
     print(f"done. {totals}")
+    if totals["train"] == 0:
+        raise SystemExit("[error] 학습용 토큰이 0 입니다. 코퍼스가 --val_tokens 보다 작습니다. --val_tokens 를 줄이세요.")
 
 
 if __name__ == "__main__":

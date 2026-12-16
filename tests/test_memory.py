@@ -101,3 +101,26 @@ def test_memory_task_sampler(tmp_path):
     # 문맥이 있는 샘플: 첫 문맥 청크는 문서 시작(<bos>)으로 시작해야 한다
     i = int(torch.nonzero(n_ctx > 0)[0])
     assert (write[i, :, 0] == 2).any()
+
+
+def test_fp16_memory_write_scaler_skips_overflow():
+    model = make_model()
+    state = model.init_memory_state(2)
+    chunk = torch.randint(0, 256, (2, 16))
+    model.memory_scaler.scale = 1e30  # 의도적으로 넘침을 일으킴
+    with torch.autocast("cpu", dtype=torch.float16):
+        model.memory_write(state, chunk)
+    assert model.memory_scaler.skipped == 1 and model.memory_scaler.scale == 5e29
+    assert state.step == 0 and all(t.abs().sum() == 0 for t in state.tensors())  # 갱신 건너뜀
+    model.memory_scaler.scale = 2.0 ** 16
+    with torch.autocast("cpu", dtype=torch.float16):
+        model.memory_write(state, chunk)
+    assert state.step == 1 and torch.isfinite(state.deltas[0]["w1"]).all()
+
+
+def test_scaler_not_used_without_fp16():
+    model = make_model()
+    model.memory_scaler.scale = 1e30
+    state = model.init_memory_state(1)
+    model.memory_write(state, torch.randint(0, 256, (1, 16)))  # fp32: 스케일러 미사용
+    assert state.step == 1 and model.memory_scaler.skipped == 0

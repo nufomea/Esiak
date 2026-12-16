@@ -54,13 +54,14 @@
     "adamw_eps": 1e-08,
     "adamw_weight_decay": 0.0,
     "grad_clip": 1.0,
-    "dtype": "bfloat16",
+    "dtype": "auto",
     "compile": false,
     "log_interval": 10,
     "eval_interval": 500,
     "eval_steps": 20,
     "save_interval": 1000,
     "seed": 1337,
-    "resume": true
+    "resume": true,
+    "time_limit_hours": 0.0
   }
 }

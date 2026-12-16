@@ -112,3 +112,36 @@ class MemoryAdam:
                     d.mul_(1 - self.lr * self.weight_decay)
                 denom = (v / bc2).sqrt_().add_(self.eps)
                 d.addcdiv_(m, denom, value=-self.lr / bc1)
+
+
+def fp16_autocast_active(device_type: str) -> bool:
+    """현재 device_type 에서 float16 autocast 가 켜져 있는지."""
+    try:
+        return torch.is_autocast_enabled(device_type) and torch.get_autocast_dtype(device_type) == torch.float16
+    except (TypeError, AttributeError):  # 구버전 PyTorch
+        return device_type == "cuda" and torch.is_autocast_enabled() and torch.get_autocast_gpu_dtype() == torch.float16
+
+
+class MemoryGradScaler:
+    """fp16 에서 기억 기록 기울기가 0 으로 사라지지(underflow) 않도록 하는 동적 로스 스케일러.
+
+    로스에 scale 을 곱해 미분하고 기울기를 다시 나눈다.  inf/nan 이 나오면 그 갱신을 건너뛰고 scale 을 절반으로,
+    growth_interval 번 연속 정상이면 2 배로 키운다 (torch.amp.GradScaler 와 같은 규칙).
+    """
+
+    def __init__(self, init_scale: float = 2.0 ** 16, growth_interval: int = 200):
+        self.scale = init_scale
+        self.growth_interval = growth_interval
+        self._good = 0
+        self.skipped = 0
+
+    def update(self, finite: bool) -> None:
+        if finite:
+            self._good += 1
+            if self._good >= self.growth_interval:
+                self.scale = min(self.scale * 2.0, 2.0 ** 24)
+                self._good = 0
+        else:
+            self.scale = max(self.scale * 0.5, 1.0)
+            self._good = 0
+            self.skipped += 1
