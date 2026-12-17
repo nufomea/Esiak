@@ -1,0 +1,256 @@
+"""세션: 게임 + 규칙 변형 + 화면 신호(검정/흰색/반투명) 상태 기계, 그리고 여러 환경을 묶은 VecEnv.
+
+한 세션의 흐름
+--------------
+  검은 화면(black_frames) ─ 새 게임·새 규칙 시작, 기억은 기본값으로 초기화
+  → 반투명(알파 0.5) 연습 구간 (practice_frames 까지)
+        교과서 플레이(demo): 미리 코딩된 플레이를 보여준다. 모델의 방향키는 무시.
+        테스트 플레이(test): 모델이 직접 조작한다.
+        결정 키 = 실전으로 스킵.  실패하면 흰 화면 후 재시작.
+  → 실전(알파 1.0, real_frames 제한)
+        클리어 → 보상 + 다음 세션(검은 화면).  실패 → 흰 화면 후 재시작 (시간은 계속 흐름).
+        제한 시간 초과 → 실패로 기록하고 다음 세션.
+
+관측: (4, 64, 64) float32 RGBA, [0, 1].
+행동(모델 키): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .base import CELL, CLEAR, DECIDE, FAIL, KEY_VEC, N_ROLES, NOOP, SCREEN, VEC_KEY, G
+from .dodge import Dodge
+from .pong import Pong
+from .snake import Snake
+
+GAMES = {"pong": Pong, "snake": Snake, "dodge": Dodge}
+
+DEFAULT_PALETTE = np.array([
+    [0.12, 0.12, 0.18],  # BG
+    [0.20, 0.80, 0.30],  # PLAYER
+    [0.90, 0.25, 0.25],  # HAZARD
+    [0.95, 0.85, 0.20],  # GOAL
+    [0.40, 0.50, 0.90],  # WALL
+], dtype=np.float32)
+
+
+@dataclass
+class EnvConfig:
+    games: tuple[str, ...] = ("pong", "snake", "dodge")
+    black_frames: int = 2
+    white_frames: int = 2
+    practice_frames: int = 128     # 반투명 연습 구간 최대 길이
+    real_frames: int = 600         # 실전 제한 시간
+    demo_prob: float = 0.5         # 연습 구간이 교과서 플레이일 확률 (나머지는 테스트 플레이)
+    practice_alpha: float = 0.5
+    # 규칙 변형: 각 항목이 켜져 있으면 세션마다 rule_prob 확률로 적용
+    rule_input_flip: bool = True   # 화면 상하/좌우 반전
+    rule_output_flip: bool = True  # 조작 상하/좌우 반전
+    rule_color: bool = True        # 색 팔레트 변경
+    rule_axis_swap: bool = True    # 키 축 교환(상하↔좌우) + 화면 90도 회전
+    rule_features: bool = True     # 게임별 추가 기능 (퐁 좌우 이동·대시, 스네이크 대기, 탄막 슬로우)
+    rule_prob: float = 0.5
+    # 보상
+    step_penalty: float = -0.001
+    clear_reward: float = 1.0
+    fail_penalty: float = -0.2
+
+
+@dataclass
+class Rules:
+    in_flip_ud: bool = False
+    in_flip_lr: bool = False
+    in_rot90: int = 0                       # 화면 반시계 90도 회전 횟수
+    key_matrix: np.ndarray = field(default_factory=lambda: np.eye(2, dtype=int))  # 모델 키 벡터 → 정준 이동
+    palette: np.ndarray = field(default_factory=lambda: DEFAULT_PALETTE.copy())
+    features: dict = field(default_factory=dict)
+
+    def describe(self) -> str:
+        parts = []
+        if self.in_flip_ud: parts.append("화면상하")
+        if self.in_flip_lr: parts.append("화면좌우")
+        if self.in_rot90: parts.append(f"화면회전{self.in_rot90 * 90}")
+        if not np.array_equal(self.key_matrix, np.eye(2, dtype=int)): parts.append(f"키{self.key_matrix.tolist()}")
+        if not np.allclose(self.palette, DEFAULT_PALETTE): parts.append("색")
+        parts += [f for f, on in self.features.items() if on]
+        return ",".join(parts) or "기본"
+
+
+def random_palette(rng: np.random.Generator, min_dist: float = 0.35) -> np.ndarray:
+    """완전한 검정/흰색과 구분되고 서로 충분히 다른 색 5 개."""
+    while True:
+        pal = rng.uniform(0.08, 0.92, size=(N_ROLES, 3)).astype(np.float32)
+        d = np.linalg.norm(pal[:, None] - pal[None], axis=-1)
+        if d[np.triu_indices(N_ROLES, 1)].min() >= min_dist:
+            return pal
+
+
+def sample_rules(rng: np.random.Generator, cfg: EnvConfig, game_cls) -> Rules:
+    p = cfg.rule_prob
+    r = Rules()
+    if cfg.rule_input_flip:
+        r.in_flip_ud, r.in_flip_lr = bool(rng.random() < p), bool(rng.random() < p)
+    m = np.eye(2, dtype=int)
+    if cfg.rule_output_flip:
+        if rng.random() < p:
+            m = np.diag([-1, 1]) @ m  # 상↔하
+        if rng.random() < p:
+            m = np.diag([1, -1]) @ m  # 좌↔우
+    if cfg.rule_axis_swap:
+        if rng.random() < p:
+            m = np.array([[0, 1], [1, 0]]) @ m  # 상하 키 ↔ 좌우 키
+        if rng.random() < p:
+            r.in_rot90 = int(rng.choice([1, 3]))
+    r.key_matrix = m
+    if cfg.rule_color and rng.random() < p:
+        r.palette = random_palette(rng)
+    r.features = {f: bool(cfg.rule_features and rng.random() < p) for f in game_cls.FEATURES}
+    return r
+
+
+class SessionEnv:
+    def __init__(self, cfg: EnvConfig, seed: int):
+        self.cfg = cfg
+        self.rng = np.random.default_rng(seed)
+        self._black = np.zeros((4, SCREEN, SCREEN), np.float32)
+        self._black[3] = 1.0
+        self._white = np.ones((4, SCREEN, SCREEN), np.float32)
+        self.game = None
+        self.rules = Rules()
+        self._begin_black()
+
+    # ------------------------------------------------------------------ 상태 전환
+    def _begin_black(self) -> None:
+        self.phase, self.left = "black", self.cfg.black_frames
+
+    def _begin_session(self) -> None:
+        name = self.cfg.games[int(self.rng.integers(len(self.cfg.games)))]
+        cls = GAMES[name]
+        self.rules = sample_rules(self.rng, self.cfg, cls)
+        self.game = cls(self.rng, self.rules.features)
+        self.mode = "demo" if self.rng.random() < self.cfg.demo_prob else "test"
+        self.practice_t = self.real_t = self.fails = 0
+        self.skipped = False
+        self.phase = "practice" if self.cfg.practice_frames > 0 else "real"
+
+    def _begin_white(self, then: str) -> None:
+        self.phase, self.left, self.after_white = "white", self.cfg.white_frames, then
+
+    def _begin_real(self) -> None:
+        self.phase = "real"
+        self.game.reset()
+
+    def _record(self, cleared: bool) -> dict:
+        return {"game": self.game.name, "cleared": cleared, "clear_time": self.real_t if cleared else None,
+                "real_frames": self.real_t, "practice_frames": self.practice_t, "practice_mode": self.mode,
+                "skipped": self.skipped, "fails": self.fails, "rules": self.rules.describe()}
+
+    # ------------------------------------------------------------------ 키 변환
+    def canonical_move(self, key: int):
+        if key not in KEY_VEC:
+            return None
+        v = self.rules.key_matrix @ np.array(KEY_VEC[key])
+        return int(v[0]), int(v[1])
+
+    def key_for(self, move) -> int:
+        """정준 이동 → 이 규칙에서 그 이동을 만드는 모델 키 (교과서 플레이의 실제 입력 키)."""
+        if move is None:
+            return NOOP
+        v = self.rules.key_matrix.T @ np.array(move)  # 직교 행렬의 역 = 전치
+        return VEC_KEY[(int(v[0]), int(v[1]))]
+
+    # ------------------------------------------------------------------ 렌더
+    def render(self) -> np.ndarray:
+        if self.phase == "black":
+            return self._black
+        if self.phase == "white":
+            return self._white
+        rgb = self.rules.palette[self.game.roles()]                    # (G, G, 3)
+        rgb = rgb.repeat(CELL, axis=0).repeat(CELL, axis=1)            # (64, 64, 3)
+        if self.rules.in_flip_ud:
+            rgb = rgb[::-1]
+        if self.rules.in_flip_lr:
+            rgb = rgb[:, ::-1]
+        if self.rules.in_rot90:
+            rgb = np.rot90(rgb, self.rules.in_rot90)
+        alpha = self.cfg.practice_alpha if self.phase == "practice" else 1.0
+        out = np.empty((4, SCREEN, SCREEN), np.float32)
+        out[:3] = rgb.transpose(2, 0, 1)
+        out[3] = alpha
+        return out
+
+    # ------------------------------------------------------------------ 진행
+    def step(self, key: int):
+        """반환: (관측, 보상, 실제로 실행된 키, 새 세션 시작 여부, 세션 기록 또는 None)"""
+        cfg = self.cfg
+        reward, executed, new_session, record = cfg.step_penalty, int(key), False, None
+        if self.phase == "black":
+            self.left -= 1
+            if self.left <= 0:
+                self._begin_session()
+        elif self.phase == "white":
+            self.left -= 1
+            if self.after_white == "real":
+                self.real_t += 1
+            if self.left <= 0:
+                self.phase = self.after_white
+                self.game.reset()
+            if self.after_white == "real" and self.real_t >= cfg.real_frames:
+                record = self._record(False)
+        elif self.phase == "practice":
+            self.practice_t += 1
+            if key == DECIDE:
+                self.skipped = True
+                self._begin_real()
+            else:
+                if self.mode == "demo":
+                    move = self.game.demo_action()
+                    executed = self.key_for(move)
+                else:
+                    move = self.canonical_move(key)
+                event = self.game.step(move, False)
+                if event == FAIL:
+                    self._begin_white("practice")
+                elif event == CLEAR:
+                    self.game.reset()
+                if self.phase == "practice" and self.practice_t >= cfg.practice_frames:
+                    self._begin_real()
+        else:  # real
+            self.real_t += 1
+            event = self.game.step(self.canonical_move(key), key == DECIDE)
+            if event == CLEAR:
+                reward += cfg.clear_reward
+                record = self._record(True)
+            elif event == FAIL:
+                reward += cfg.fail_penalty
+                self.fails += 1
+                self._begin_white("real")
+            if record is None and self.real_t >= cfg.real_frames:
+                record = self._record(False)
+        if record is not None:
+            self._begin_black()
+            new_session = True
+        return self.render(), reward, executed, new_session, record
+
+
+class VecEnv:
+    """SessionEnv n 개를 묶어 배치로 진행한다 (환경마다 독립된 게임·규칙·세션)."""
+
+    def __init__(self, n: int, cfg: EnvConfig, seed: int = 0):
+        self.envs = [SessionEnv(cfg, seed * 100_003 + i) for i in range(n)]
+        self.n = n
+
+    def observe(self) -> np.ndarray:
+        return np.stack([e.render() for e in self.envs])
+
+    def step(self, keys):
+        obs, rew, exe, new, records = [], [], [], [], []
+        for e, k in zip(self.envs, keys):
+            o, r, x, ns, rec = e.step(int(k))
+            obs.append(o), rew.append(r), exe.append(x), new.append(ns)
+            if rec is not None:
+                records.append(rec)
+        return (np.stack(obs), np.asarray(rew, np.float32), np.asarray(exe, np.int64),
+                np.asarray(new, bool), records)

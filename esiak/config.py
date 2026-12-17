@@ -20,6 +20,7 @@ class ModelConfig:
     norm_eps: float = 1e-6
     tie_embeddings: bool = True
     dropout: float = 0.0
+    causal_attention: bool = True  # False: 양방향 어텐션 (이미지 패치 토큰용)
 
     # ---- MoE (MoE++ 스타일 zero expert + aux-loss-free bias balancing) ----
     n_experts: int = 8            # 실제(연산하는) 라우팅 전문가 수

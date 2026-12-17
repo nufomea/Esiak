@@ -10,7 +10,9 @@ from ..config import TrainConfig
 from .muon import Muon
 
 # 2D 이지만 관례상 AdamW 로 학습하는 파라미터 (이름 일부 일치)
-ADAMW_2D_KEYWORDS = ("tok_emb", "lm_head", "router.gate")
+ADAMW_2D_KEYWORDS = ("tok_emb", "lm_head", "router.gate",
+                     # 게임 모델의 입력 임베딩과 출력 헤드
+                     "patch_embed", "pos_emb", "readout_emb", "action_emb", "_head")
 
 
 def split_params(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter], list[str], list[str]]:

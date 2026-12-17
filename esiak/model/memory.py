@@ -57,12 +57,13 @@ class MemoryNet(nn.Module):
 
 @dataclass
 class MemoryState:
-    """한 세션(배치)의 기억 상태: 레이어별 Δ 와 기억 전용 Adam 상태.  모두 fp32, 배치 차원 B 를 가진다."""
+    """한 배치의 기억 상태: 레이어별 Δ 와 기억 전용 Adam 상태.  모두 fp32, 배치 차원 B 를 가진다.
+    배치의 각 행(시퀀스 / 게임 환경)은 독립된 기억이며 Adam 스텝 수도 행마다 따로 센다."""
 
     deltas: list[dict[str, torch.Tensor]]
     exp_avg: list[dict[str, torch.Tensor]]
     exp_avg_sq: list[dict[str, torch.Tensor]]
-    step: int = 0
+    steps: torch.Tensor  # (B,) 행별 Adam 스텝 수
     write_losses: list[float] = field(default_factory=list)
 
     @classmethod
@@ -70,11 +71,17 @@ class MemoryState:
         def make():
             return [{k: torch.zeros(batch_size, *s, device=device) for k, s in layer.items()} for layer in shapes]
 
-        return cls(deltas=make(), exp_avg=make(), exp_avg_sq=make())
+        return cls(deltas=make(), exp_avg=make(), exp_avg_sq=make(),
+                   steps=torch.zeros(batch_size, device=device))
 
     @property
     def batch_size(self) -> int:
         return next(iter(self.deltas[0].values())).shape[0]
+
+    @property
+    def step(self) -> int:
+        """가장 많이 갱신된 행의 스텝 수 (모든 행이 함께 갱신되는 언어 모델에서는 곧 공통 스텝 수)."""
+        return int(self.steps.max().item()) if self.steps.numel() else 0
 
     def reset(self) -> None:
         """새 세션: 기본값(Δ=0)과 빈 옵티마이저 상태로 초기화."""
@@ -82,36 +89,93 @@ class MemoryState:
             for layer in group:
                 for t in layer.values():
                     t.zero_()
-        self.step = 0
+        self.steps.zero_()
         self.write_losses.clear()
+
+    @torch.no_grad()
+    def reset_rows(self, mask: torch.Tensor) -> None:
+        """mask (B,) bool 인 행만 새 세션으로 초기화 (예: 세션이 끝난 게임 환경)."""
+        if not bool(mask.any()):
+            return
+        mask = mask.to(self.steps.device)
+        for group in (self.deltas, self.exp_avg, self.exp_avg_sq):
+            for layer in group:
+                for t in layer.values():
+                    t[mask] = 0
+        self.steps[mask] = 0
 
     def tensors(self) -> list[torch.Tensor]:
         return [layer[k] for layer in self.deltas for k in MEMORY_KEYS]
 
 
 class MemoryAdam:
-    """기억 전용 Adam.  원소별 연산이라 배치(시퀀스)마다 독립적으로 동작한다."""
+    """기억 전용 Adam.  원소별 연산이라 배치의 행마다 독립적으로 동작한다."""
 
     def __init__(self, lr: float, betas: tuple[float, float], eps: float, weight_decay: float = 0.0):
         self.lr, self.betas, self.eps, self.weight_decay = lr, betas, eps, weight_decay
 
     @torch.no_grad()
-    def step(self, state: MemoryState, grads: list[torch.Tensor]) -> None:
-        state.step += 1
+    def step(self, state: MemoryState, grads: list[torch.Tensor], active: torch.Tensor | None = None) -> None:
+        """active (B,) bool 이 주어지면 그 행만 갱신한다 (나머지 행은 Δ·Adam 상태·스텝 수 그대로)."""
+        if active is None:
+            active = torch.ones_like(state.steps, dtype=torch.bool)
+        active = active.to(state.steps.device)
+        if not bool(active.any()):
+            return
+        state.steps += active.float()
         b1, b2 = self.betas
-        bc1 = 1 - b1 ** state.step
-        bc2 = 1 - b2 ** state.step
+        t = state.steps.clamp(min=1).view(-1, 1, 1)
+        bc1, bc2 = 1 - b1 ** t, 1 - b2 ** t
+        keep = active.view(-1, 1, 1)
         it = iter(grads)
         for d_l, m_l, v_l in zip(state.deltas, state.exp_avg, state.exp_avg_sq):
             for k in MEMORY_KEYS:
                 g = next(it).float()
                 d, m, v = d_l[k], m_l[k], v_l[k]
-                m.mul_(b1).add_(g, alpha=1 - b1)
-                v.mul_(b2).addcmul_(g, g, value=1 - b2)
-                if self.weight_decay:
-                    d.mul_(1 - self.lr * self.weight_decay)
-                denom = (v / bc2).sqrt_().add_(self.eps)
-                d.addcdiv_(m, denom, value=-self.lr / bc1)
+                m_new = m * b1 + g * (1 - b1)
+                v_new = v * b2 + g * g * (1 - b2)
+                d_new = d * (1 - self.lr * self.weight_decay) if self.weight_decay else d
+                d_new = d_new - self.lr * (m_new / bc1) / ((v_new / bc2).sqrt() + self.eps)
+                m.copy_(torch.where(keep, m_new, m))
+                v.copy_(torch.where(keep, v_new, v))
+                d.copy_(torch.where(keep, d_new, d))
+
+
+def write_memory(blocks, state: MemoryState, x: torch.Tensor, loss_fn, optimizer: MemoryAdam,
+                 scaler: "MemoryGradScaler | None", steps: int = 1, active: torch.Tensor | None = None) -> torch.Tensor:
+    """기억 기록 공용 루틴 (언어 모델·게임 모델 공통).
+
+    x: (B, T, D) 1번 레이어 어텐션을 거친 입력 (메인 파라미터와 분리됨).
+    작은 기억 모델 = [RMSNorm_l → 기억_l → 잔차] x L 를 통과시킨 h 에 대해 loss_fn(h) -> (B,) 행별 로스를 구하고,
+    Δ 만 기억 전용 Adam 으로 갱신한다.  메인 파라미터(정규화·출력층 포함)는 모두 고정.
+    fp16 autocast 이면 scaler 로 동적 로스 스케일링을 하고, 넘침이 생기면 그 갱신을 건너뛴다.
+    반환: 마지막 갱신 직전의 행별 로스 (B,).
+    """
+    per_sample = None
+    for _ in range(steps):
+        leaves = [t.detach().requires_grad_(True) for t in state.tensors()]
+        it = iter(leaves)
+        deltas = [{k: next(it) for k in MEMORY_KEYS} for _ in blocks]
+        with torch.enable_grad():
+            h = x
+            for block, d in zip(blocks, deltas):
+                h = h + block.ffn.memory(block.ffn_norm(h, detach_weight=True), d, detach_base=True).to(h.dtype)
+            per_sample = loss_fn(h)
+            # 합의 기울기 = 행별 로스의 기울기 (각 Δ 는 자기 행에만 영향)
+            total = per_sample.sum()
+            if scaler is not None:
+                total = total * scaler.scale
+            grads = torch.autograd.grad(total, leaves)
+        if scaler is not None:
+            grads = [g.float() / scaler.scale for g in grads]
+            finite = bool(torch.stack([torch.isfinite(g).all() for g in grads]).all())
+            scaler.update(finite)
+            if not finite:
+                continue  # 넘침(overflow): 이번 갱신은 건너뛰고 더 작은 scale 로 다음 스텝
+        optimizer.step(state, list(grads), active)
+    per_sample = per_sample.detach()
+    state.write_losses.append(per_sample.mean().item())
+    return per_sample
 
 
 def fp16_autocast_active(device_type: str) -> bool:

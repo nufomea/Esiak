@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from ..config import ModelConfig
 from .attention import Attention
 from .layers import RMSNorm
-from .memory import MEMORY_KEYS, MemoryAdam, MemoryGradScaler, MemoryState, fp16_autocast_active
+from .memory import MemoryAdam, MemoryGradScaler, MemoryState, fp16_autocast_active, write_memory
 from .moe import MoE, ZeroExpertRouter
 
 
@@ -92,34 +92,14 @@ class Transformer(nn.Module):
             x = (x + b0.attn(b0.attn_norm(x))).detach()
         targets = tokens[:, 1:].reshape(-1)
         lm_w = self.lm_head.weight.detach()
-        per_sample = None
         scaler = self.memory_scaler if fp16_autocast_active(tokens.device.type) else None
-        for _ in range(steps):
-            leaves = [t.detach().requires_grad_(True) for t in state.tensors()]
-            it = iter(leaves)
-            deltas = [{k: next(it) for k in MEMORY_KEYS} for _ in self.blocks]
-            with torch.enable_grad():
-                h = x
-                for block, d in zip(self.blocks, deltas):
-                    h = h + block.ffn.memory(block.ffn_norm(h, detach_weight=True), d, detach_base=True).to(h.dtype)
-                logits = F.linear(self.norm(h, detach_weight=True), lm_w)[:, :-1]
-                tok_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets, reduction="none")
-                per_sample = tok_loss.view(tokens.shape[0], -1).mean(1)
-                # 합의 기울기 = 시퀀스별 로스의 기울기 (각 Δ 는 자기 시퀀스에만 영향)
-                total = per_sample.sum()
-                if scaler is not None:
-                    total = total * scaler.scale
-                grads = torch.autograd.grad(total, leaves)
-            if scaler is not None:
-                grads = [g.float() / scaler.scale for g in grads]
-                finite = bool(torch.stack([torch.isfinite(g).all() for g in grads]).all())
-                scaler.update(finite)
-                if not finite:
-                    continue  # 넘침(overflow): 이번 갱신은 건너뛰고 더 작은 scale 로 다음 스텝
-            self.memory_optimizer.step(state, list(grads))
-        per_sample = per_sample.detach()
-        state.write_losses.append(per_sample.mean().item())
-        return per_sample
+
+        def ntp_loss(h: torch.Tensor) -> torch.Tensor:
+            logits = F.linear(self.norm(h, detach_weight=True), lm_w)[:, :-1]
+            tok_loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets, reduction="none")
+            return tok_loss.view(tokens.shape[0], -1).mean(1)
+
+        return write_memory(self.blocks, state, x, ntp_loss, self.memory_optimizer, scaler, steps)
 
     def memory_write_sequence(self, state: MemoryState, tokens: torch.Tensor) -> None:
         """긴 토큰열을 memory_chunk_len 단위 청크로 나눠 순서대로 기록 (RNN 처럼)."""

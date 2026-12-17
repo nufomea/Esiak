@@ -22,6 +22,7 @@ class Attention(nn.Module):
         self.wo = nn.Linear(d, d, bias=False)
         self.rope = RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
         self.dropout = cfg.dropout
+        self.causal = cfg.causal_attention
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
@@ -31,7 +32,7 @@ class Attention(nn.Module):
         q, k = self.rope(q, k)
         # SDPA 는 GPU/dtype 조건(예: Ampere 이상 + bf16/fp16)이 맞으면 FlashAttention 커널을 사용한다.
         y = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0
+            q, k, v, is_causal=self.causal, dropout_p=self.dropout if self.training else 0.0
         )
         y = y.transpose(1, 2).contiguous().view(B, T, D)
         return self.wo(y)

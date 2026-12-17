@@ -5,7 +5,8 @@
 주 연구 주제는 **TTT(Test-Time Training)** 로, 모델이 추론 중에도 새로운 정보를 배워 성장하고,
 컨텍스트 윈도우의 한계를 넘어서며, 학습되지 않은 문제를 주어진 정보만으로 해결하는 능력을 기르는 것입니다.
 
-이 저장소는 현재 그 기반이 되는 **사전학습 환경**과 **기억 신경망(TTT)** 을 담고 있습니다.
+이 저장소는 현재 그 기반이 되는 **사전학습 환경**과 **기억 신경망(TTT)** 을 담고 있고,
+같은 기억 신경망을 작은 비용으로 시험하기 위한 **게임 강화학습 실험**(아래 "게임 강화학습")을 함께 담고 있습니다.
 
 ## 구성
 
@@ -105,18 +106,77 @@ esiak/
   tokenizer.py         SentencePiece 래퍼, 특수 토큰
   chat_template.py     대화 템플릿 포맷터/파서 (SFT 용)
   sampling.py          temperature / top-k / top-p / eos 샘플링, 생성
+  games/               pong / snake / dodge, 세션·규칙 변형 환경 (SessionEnv, VecEnv)
+  rl/                  게임 모델(기억/비교), A2C 학습·평가, 설정
 scripts/
   download_corpus.py   인터넷 → data/corpus.jsonl (토크나이저·base 학습 공용)
   train_tokenizer.py   corpus.jsonl → SentencePiece BPE
   prepare_data.py      corpus.jsonl → 토큰 샤드(.bin)
   generate.py          체크포인트에서 텍스트 생성
+  train_rl.py          게임 강화학습 (A2C)
+  eval_rl.py           게임 모델 평가 (기억만 갱신)
 kaggle/
-  run.py               Kaggle 실행기 (data / train / sample 단계, 체크포인트 자동 이어받기)
+  run.py               Kaggle 실행기 (data / train / sample / rl / rl_eval 단계, 체크포인트 자동 이어받기)
   esiak_kaggle.ipynb   Kaggle 노트북
-configs/               base.json (기본), kaggle.json (Kaggle T4), debug.json (초소형 동작 확인용)
+configs/               base.json (기본), kaggle.json (Kaggle T4), debug.json (초소형 동작 확인용),
+                       rl_gpu.json / rl_cpu.json (게임 강화학습)
 train.py               사전학습 루프 (grad accumulation, 평가, 체크포인트/재개)
 tests/                 단위 테스트
 ```
+
+## 게임 강화학습 (기억 신경망 시험, `esiak/games`, `esiak/rl`)
+
+언어 모델 학습 비용 없이 기억 신경망의 **빠른 적응**을 시험한다. 모델은 64×64 RGBA 화면을 보고
+행동(없음/↑/↓/←/→/결정)과 다음 화면 예측 이미지를 출력하며, 규칙이 매번 바뀌는 게임을 최대한 빨리 클리어해야 한다.
+
+**게임** (32×32 격자를 2배 확대해 64×64 로 렌더)
+
+| 게임 | 클리어 | 실패 | 결정 키 (기능이 켜진 세션에서만) |
+|---|---|---|---|
+| pong | 스크립트 상대에게 3점 | 공을 놓침 | 대시 (공 쪽으로 3칸, 쿨다운 8) |
+| snake | 먹이 5개 | 벽/몸 충돌 | 대기 (한 번 멈춤, 쿨다운 3) |
+| dodge (탄막 피하기) | 코인 5개 | 탄에 맞음 | 탄 느리게 (24프레임, 쿨다운 60) |
+
+**세션** (`esiak/games/session.py`)
+
+- **검은 화면** = 세션 종료 → 다음 세션은 게임과 규칙을 무작위로 다시 뽑는다.
+- **반투명 화면** (알파 0.5) = 연습 단계 (`practice_frames`). 무작위로 교과서 플레이(코딩된 시범, 모델은 실행된
+  키를 본다) 또는 직접 시험 플레이. 이 단계에서 결정 키를 누르면 바로 실전으로 넘어간다.
+- **실전** (알파 1). 클리어하면 바로 검은 화면 → 다음 게임. 실패하면 **흰 화면** 후 재시작하고 타이머는 계속 흐른다.
+  `real_frames` 를 넘기면 실패로 기록. 클리어 시간 = 실전 시작부터 클리어까지의 프레임 수.
+- 규칙 변형 (각각 `rule_prob` 확률): 입력 반전(상하/좌우), 출력(키) 반전, 색 변경, 축 교환(키 축 교환 +
+  화면 90° 회전), 기능 추가 (pong 좌우 이동·대시, snake 대기, dodge 느리게).
+- 보상: 프레임당 `step_penalty` -0.001, 클리어 +1, 실패 -0.2.
+
+**모델** (`esiak/rl/model.py`) — 언어 모델과 같은 블록 (RMSNorm, SwiGLU, Zero Expert MoE, Muon+AdamW).
+최근 `frames` 개 화면을 8×8 패치(화면당 64 토큰)로 자르고, 화면별로 직전에 실행된 행동 임베딩을 더한 뒤
+양방향 어텐션으로 처리한다. 읽기 토큰 → 정책·가치, 최근 화면 패치 토큰 + 실행된 행동 → 다음 화면 예측.
+
+- **기억 모델** (`--use_memory true`): MoE 공유 전문가 자리가 기억 신경망. `memory_write_every` 프레임마다
+  모은 (화면, 실행된 행동 → 다음 화면) 전이로 **다음 화면 예측 로스**를 계산해, 메인 파라미터는 고정한 채
+  기억(Δ) 만 별도 Adam 으로 갱신한다 (언어 모델의 NTP 기록과 같은 방식). 환경마다 기억이 따로 있고,
+  세션이 바뀌면 그 환경의 기억만 기본값으로 초기화된다.
+- **비교 모델** (`--use_memory false`): 같은 크기의 일반 SwiGLU 공유 전문가. 파라미터 수가 같다.
+- 메인 모델 학습: A2C (GAE) + 엔트로피 + 다음 화면 예측 보조 로스 (`aux_coef`).
+
+**학습 / 평가**
+
+```bash
+python scripts/train_rl.py --config configs/rl_gpu.json --out_dir checkpoints/rl/memory
+python scripts/train_rl.py --config configs/rl_gpu.json --use_memory false --out_dir checkpoints/rl/baseline
+python scripts/train_rl.py --config configs/rl_cpu.json          # CPU 용 작은 설정
+# 평가: 메인 파라미터 고정, 기억만 갱신
+python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 300
+python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --no_memory_write   # 기억 기록 끔
+python scripts/eval_rl.py --ckpt checkpoints/rl/baseline/ckpt.pt
+```
+
+학습 로그에는 최근 `metrics_window` 세션의 클리어율·평균 클리어 시간(게임별 포함)과 연습 단계 길이, 스킵 비율,
+보조 예측 로스(`aux`), 기억 기록 로스(`mem`)가 나온다. 체크포인트(`ckpt.pt`) 의 `history` 에 로그가 함께 저장된다.
+평가 결과는 JSON (`eval_mem.json`, `eval_nomem.json`) 으로 저장된다.
+
+Kaggle: 노트북에서 `STAGE = "rl"` (기본 `--rl_model both`: T4×2 면 두 모델을 GPU 하나씩 동시에 학습),
+평가는 `STAGE = "rl_eval"`. 출력 `/kaggle/working/rl/<memory|baseline>/` 을 다음 세션 입력으로 붙이면 이어서 학습한다.
 
 ## Kaggle 에서 학습
 
