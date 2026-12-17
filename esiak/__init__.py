@@ -1,1 +1,1 @@
-"""Esiak: 작은 언어 모델에서 신경 가소성(Test-Time Training)을 연구하기 위한 기반 코드."""
+"""Esiak: 기억 신경망(Test-Time Training)으로 규칙이 바뀌는 게임에 빠르게 적응하는 모델을 연구하는 코드."""

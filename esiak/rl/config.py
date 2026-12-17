@@ -45,17 +45,9 @@ class RLTrainConfig:
     resume: bool = True
 
 
-def default_model_config() -> ModelConfig:
-    return ModelConfig(
-        vocab_size=1, d_model=256, n_layers=6, n_heads=4, max_seq_len=512, causal_attention=False,
-        tie_embeddings=False, n_experts=4, n_zero_experts=2, top_k=2, n_shared_experts=1, expert_hidden=256,
-        target_zero_ratio=0.25, use_memory=True, memory_hidden=256, memory_steps_per_chunk=1, memory_lr=1e-3,
-    )
-
-
 @dataclass
 class RLConfig:
-    model: ModelConfig = field(default_factory=default_model_config)
+    model: ModelConfig = field(default_factory=ModelConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     env: EnvConfig = field(default_factory=EnvConfig)
     train: RLTrainConfig = field(default_factory=RLTrainConfig)
@@ -75,6 +67,9 @@ class RLConfig:
         for s in cls.SECTIONS:
             sec = getattr(cfg, s)
             for k, v in d.get(s, {}).items():
+                if not hasattr(sec, k):
+                    print(f"[config] 알 수 없는 설정 무시: {s}.{k}")
+                    continue
                 cur = getattr(sec, k)
                 setattr(sec, k, tuple(v) if isinstance(cur, tuple) else v)
         return cfg
@@ -121,6 +116,5 @@ def parse_rl_config(argv=None, description: str = "") -> tuple[RLConfig, argpars
     if not cfg.model.use_memory:
         # 비교 모델: 기억 신경망 대신 같은 크기의 일반 SwiGLU 공유 전문가
         cfg.model.n_shared_experts = max(1, cfg.model.memory_hidden // cfg.model.expert_hidden)
-    cfg.model.causal_attention = False
     args.rest = rest
     return cfg, args

@@ -59,7 +59,8 @@ def main(argv=None) -> None:
                 "greedy": args.greedy})
     print(json.dumps(res, indent=2, ensure_ascii=False))
     out = args.out or os.path.join(os.path.dirname(args.ckpt),
-                                   f"eval_{'mem' if res['memory_writes'] else 'nomem'}{'_greedy' if args.greedy else ''}.json")
+                                   f"eval{'' if not cfg.model.use_memory else '_mem' if res['memory_writes'] else '_nomem'}"
+                                   f"{'_greedy' if args.greedy else ''}.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2, ensure_ascii=False)
     print(f"saved {out}")

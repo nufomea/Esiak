@@ -6,13 +6,10 @@ import math
 import torch
 import torch.nn as nn
 
-from ..config import TrainConfig
 from .muon import Muon
 
 # 2D 이지만 관례상 AdamW 로 학습하는 파라미터 (이름 일부 일치)
-ADAMW_2D_KEYWORDS = ("tok_emb", "lm_head", "router.gate",
-                     # 게임 모델의 입력 임베딩과 출력 헤드
-                     "patch_embed", "pos_emb", "readout_emb", "action_emb", "_head")
+ADAMW_2D_KEYWORDS = ("router.gate", "patch_embed", "pos_emb", "readout_emb", "action_emb", "_head")
 
 
 def split_params(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter], list[str], list[str]]:
@@ -65,7 +62,8 @@ class OptimizerBundle:
                 g.setdefault("initial_lr", g["lr"])
 
 
-def build_optimizer(model: nn.Module, cfg: TrainConfig, device_type: str = "cuda") -> OptimizerBundle:
+def build_optimizer(model: nn.Module, cfg, device_type: str = "cuda") -> OptimizerBundle:
+    """cfg: muon_* / adamw_* 필드를 가진 학습 설정 (RLTrainConfig)."""
     muon_params, adamw_params, _, _ = split_params(model)
     muon = Muon(
         muon_params,

@@ -43,7 +43,7 @@ class ZeroExpertRouter(nn.Module):
         # 균형 조정용 bias (gradient 없음, state_dict 에 저장됨)
         self.register_buffer("expert_bias", torch.zeros(self.n_experts))
         self.register_buffer("zero_bias", torch.zeros(()))
-        # 다음 bias 갱신까지 누적되는 선택 통계 (grad accumulation 구간 전체)
+        # 다음 bias 갱신까지 누적되는 선택 통계 (한 업데이트 구간 전체)
         self.register_buffer("expert_counts", torch.zeros(self.n_experts), persistent=False)
         self.register_buffer("zero_count", torch.zeros(()), persistent=False)
         self.register_buffer("slot_count", torch.zeros(()), persistent=False)

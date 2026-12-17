@@ -1,15 +1,10 @@
 {
   "model": {
-    "vocab_size": 1,
     "d_model": 128,
     "n_layers": 4,
     "n_heads": 4,
-    "max_seq_len": 256,
-    "rope_theta": 10000.0,
     "norm_eps": 1e-06,
-    "tie_embeddings": false,
     "dropout": 0.0,
-    "causal_attention": false,
     "n_experts": 4,
     "n_zero_experts": 2,
     "top_k": 2,
@@ -20,8 +15,7 @@
     "zero_bias_update_rate": 0.001,
     "use_memory": true,
     "memory_hidden": 128,
-    "memory_chunk_len": 256,
-    "memory_steps_per_chunk": 1,
+    "memory_steps_per_write": 1,
     "memory_lr": 0.001,
     "memory_betas": [
       0.9,

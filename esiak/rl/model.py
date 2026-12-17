@@ -2,12 +2,12 @@
 
 * 프레임을 8x8 패치 64 개 토큰으로 자르고, 최근 K 프레임 토큰 + 읽기(readout) 토큰 1 개를 양방향 어텐션으로 본다.
 * 각 프레임 토큰에는 그 프레임 직후에 실행된 행동(마지막 프레임은 '아직 모름')의 임베딩을 더한다.
-* 블록은 언어 모델과 같은 Block (MoE + zero expert).  use_memory=True 이면 공유 전문가 자리가 기억 신경망,
+* 블록은 pre-norm Block (양방향 어텐션 + MoE/zero expert).  use_memory=True 이면 공유 전문가 자리가 기억 신경망,
   False 이면 같은 크기의 일반 SwiGLU 공유 전문가 (비교 모델).
 * 출력: 정책 logits (6 키), 가치, 다음 프레임 예측 (행동 조건부, RGBA 64x64).
 * 기억 기록 (use_memory): 전이 (최근 K 프레임, 행동 → 다음 프레임) 을 모아
     프레임 임베딩 → 1번 레이어 어텐션(고정) → [RMSNorm → 기억_l → 잔차] x L → 최종 norm·이미지 헤드(고정)
-  로 다음 프레임을 예측하는 MSE 로 Δ 만 기억 전용 Adam 으로 갱신한다 (언어 모델의 NTP 기록과 같은 구조).
+  로 다음 프레임을 예측하는 MSE 로 Δ 만 기억 전용 Adam 으로 갱신한다 (NTP 와 같은 방식).
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from ..games.base import N_ACTIONS, SCREEN
 from ..model.layers import RMSNorm
 from ..model.memory import MemoryAdam, MemoryGradScaler, MemoryState, fp16_autocast_active, write_memory
 from ..model.moe import ZeroExpertRouter
-from ..model.transformer import Block
+from ..model.block import Block
 
 UNKNOWN_ACTION = N_ACTIONS  # 아직 실행되지 않은 행동 자리
 
@@ -37,7 +37,6 @@ class VisionConfig:
 class GameModel(nn.Module):
     def __init__(self, cfg: ModelConfig, vcfg: VisionConfig):
         super().__init__()
-        assert not cfg.causal_attention, "이미지 토큰은 양방향 어텐션을 쓴다 (causal_attention=False)"
         self.cfg, self.vcfg = cfg, vcfg
         d = cfg.d_model
         self.grid = SCREEN // vcfg.patch
@@ -135,7 +134,7 @@ class GameModel(nn.Module):
         반환: 환경별 예측 로스 (B,)
         """
         B, W = executed.shape
-        steps = steps or self.cfg.memory_steps_per_chunk
+        steps = steps or self.cfg.memory_steps_per_write
         b0 = self.blocks[0]
         with torch.no_grad():
             x = self.embed(frames.flatten(0, 1), actions.flatten(0, 1))  # (B*W, L, d)

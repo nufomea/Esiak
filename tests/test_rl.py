@@ -14,7 +14,7 @@ from esiak.rl.model import GameModel
 
 def tiny_rl_cfg(tmp_path=None, use_memory=True) -> RLConfig:
     argv = ["--d_model", "32", "--n_layers", "2", "--n_heads", "2", "--expert_hidden", "32",
-            "--memory_hidden", "32", "--max_seq_len", "160", "--frames", "2", "--n_envs", "2",
+            "--memory_hidden", "32", "--frames", "2", "--n_envs", "2",
             "--rollout_len", "4", "--memory_write_every", "4", "--practice_frames", "8", "--real_frames", "30",
             "--log_interval", "1", "--save_interval", "2", "--total_updates", "3", "--device", "cpu",
             "--use_memory", str(use_memory).lower()]

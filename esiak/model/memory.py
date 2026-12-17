@@ -3,13 +3,13 @@
 개념
 ----
 * 각 레이어 MoE 의 공유 전문가(항상 활성) 자리에 들어가는 SwiGLU 이다.  구조는 일반 FFN 과 같다.
-* 가중치 = **학습되는 초기값 W0** (메인 파라미터) + **시퀀스별 변화량 Δ** (MemoryState).
-  - 세션(시퀀스)이 시작되면 Δ = 0, 즉 모든 시퀀스가 같은 기본값 W0 에서 출발한다.
-  - 배치 안의 시퀀스마다 Δ 를 따로 가지므로 컨텍스트가 다르면 기억도 달라진다.
+* 가중치 = **학습되는 초기값 W0** (메인 파라미터) + **환경별 변화량 Δ** (MemoryState).
+  - 세션이 시작되면 Δ = 0, 즉 모든 환경이 같은 기본값 W0 에서 출발한다.
+  - 배치의 환경(게임)마다 Δ 를 따로 가지므로 겪은 일이 다르면 기억도 달라진다.
 * 기록(write): 1번 레이어 어텐션을 거친 토큰 → 기억_1 → ... → 기억_L (각 레이어의 FFN 앞 RMSNorm 과
-  잔차 연결을 공유) → 최종 norm → lm_head 로 이루어진 "작은 기억 모델" 로 다음 토큰 예측(NTP) 을 하고,
-  그 로스로 Δ 만 별도의 Adam(MemoryAdam) 으로 갱신한다.  메인 파라미터는 기록 중 고정된다.
-  청크 단위로 순서대로 갱신하므로 Δ 가 RNN 의 은닉 상태처럼 동작한다.
+  잔차 연결을 공유) → 최종 norm → 출력 헤드로 이루어진 "작은 기억 모델" 로 예측 과제(게임 모델: 다음 화면
+  예측) 를 풀고, 그 로스로 Δ 만 별도의 Adam(MemoryAdam) 으로 갱신한다.  메인 파라미터는 기록 중 고정된다.
+  플레이하면서 순서대로 갱신하므로 Δ 가 RNN 의 은닉 상태처럼 동작한다.
 * 읽기(read): 메인 모델의 forward 에서 기억은 W0 + Δ.detach() 로 쓰인다.  Δ 로는 기울기가 흐르지 않고
   (프리즈), W0 에는 1차 근사(FOMAML) 기울기가 흘러 "좋은 기본값" 이 학습된다.
 """
@@ -58,7 +58,7 @@ class MemoryNet(nn.Module):
 @dataclass
 class MemoryState:
     """한 배치의 기억 상태: 레이어별 Δ 와 기억 전용 Adam 상태.  모두 fp32, 배치 차원 B 를 가진다.
-    배치의 각 행(시퀀스 / 게임 환경)은 독립된 기억이며 Adam 스텝 수도 행마다 따로 센다."""
+    배치의 각 행(게임 환경)은 독립된 기억이며 Adam 스텝 수도 행마다 따로 센다."""
 
     deltas: list[dict[str, torch.Tensor]]
     exp_avg: list[dict[str, torch.Tensor]]
@@ -80,7 +80,7 @@ class MemoryState:
 
     @property
     def step(self) -> int:
-        """가장 많이 갱신된 행의 스텝 수 (모든 행이 함께 갱신되는 언어 모델에서는 곧 공통 스텝 수)."""
+        """가장 많이 갱신된 행의 스텝 수."""
         return int(self.steps.max().item()) if self.steps.numel() else 0
 
     def reset(self) -> None:
@@ -143,7 +143,7 @@ class MemoryAdam:
 
 def write_memory(blocks, state: MemoryState, x: torch.Tensor, loss_fn, optimizer: MemoryAdam,
                  scaler: "MemoryGradScaler | None", steps: int = 1, active: torch.Tensor | None = None) -> torch.Tensor:
-    """기억 기록 공용 루틴 (언어 모델·게임 모델 공통).
+    """기억 기록 루틴.
 
     x: (B, T, D) 1번 레이어 어텐션을 거친 입력 (메인 파라미터와 분리됨).
     작은 기억 모델 = [RMSNorm_l → 기억_l → 잔차] x L 를 통과시킨 h 에 대해 loss_fn(h) -> (B,) 행별 로스를 구하고,
