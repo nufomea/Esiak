@@ -40,7 +40,7 @@
 ## 커리큘럼 (`esiak/rl/a2c.py` 의 `Curriculum`)
 
 학습은 쉬운 단계에서 시작해, 각 단계에서 최근 `curriculum_window`(200) 세션의 클리어율이
-`curriculum_threshold`(0.5) 이상이면 다음 단계로 올라간다 (체크포인트에 저장되어 이어서 학습할 때도 유지).
+`curriculum_threshold`(0.7) 이상이면 다음 단계로 올라간다 (체크포인트에 저장되어 이어서 학습할 때도 유지).
 
 | 단계 | 1 | 2 | 3 | 4 | 5 (최종) |
 |---|---|---|---|---|---|
@@ -54,7 +54,7 @@
 
 pre-norm 블록 (RMSNorm, 양방향 MHA, SwiGLU Zero Expert MoE), Muon+AdamW.
 정밀도: CPU 는 fp32, bf16 하드웨어 지원 GPU(Ampere 이상)는 bf16, T4 등 그 밖의 GPU 는 fp16.
-최근 `frames` 개 화면을 8×8 패치(화면당 64 토큰)로 자르고, 화면별로 직전에 실행된 행동 임베딩을 더한 뒤
+최근 `frames` 개 화면을 `patch`×`patch` 패치(GPU 설정 8×8 = 화면당 64 토큰, CPU 설정 16×16 = 16 토큰)로 자르고, 화면별로 직전에 실행된 행동 임베딩을 더한 뒤
 양방향 어텐션으로 처리한다. 읽기 토큰 → 정책·가치, 최근 화면 패치 토큰 + 실행된 행동 → 다음 화면 예측.
 
 - **기억 모델** (`--use_memory true`): MoE 공유 전문가 자리가 기억 신경망. `memory_write_every` 프레임마다

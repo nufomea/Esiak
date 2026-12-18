@@ -42,7 +42,7 @@ class RLTrainConfig:
     # env.rule_prob 의 절반 → env.rule_prob 로 올린다.  각 단계에서 curriculum_window 세션의 클리어율이
     # curriculum_threshold 이상이면 다음 단계로.
     curriculum: bool = True
-    curriculum_threshold: float = 0.5
+    curriculum_threshold: float = 0.7
     curriculum_window: int = 200
     seed: int = 0
     log_interval: int = 50

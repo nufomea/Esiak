@@ -83,7 +83,7 @@
     "device": "auto",
     "threads": 0,
     "curriculum": true,
-    "curriculum_threshold": 0.5,
+    "curriculum_threshold": 0.7,
     "curriculum_window": 200,
     "seed": 0,
     "log_interval": 50,
