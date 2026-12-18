@@ -8,19 +8,23 @@
         테스트 플레이(test): 모델이 직접 조작한다.
         결정 키 = 실전으로 스킵.  실패하면 흰 화면 후 재시작.
   → 실전(알파 1.0, real_frames 제한)
+        득점·먹이·코인 → point_reward.
         클리어 → 보상 + 다음 세션(검은 화면).  실패 → 흰 화면 후 재시작 (시간은 계속 흐름).
         제한 시간 초과 → 실패로 기록하고 다음 세션.
+  클리어 시간 = 연습 프레임 + 실전 프레임 (연습을 오래 볼수록 불리).  클리어 보상은 빠를수록 크다:
+        clear_reward × (1 + speed_bonus × (1 − 클리어 시간 / (practice_frames + real_frames)))
 
 관측: (4, 64, 64) float32 RGBA, [0, 1].
 행동(모델 키): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정.
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .base import CELL, CLEAR, DECIDE, FAIL, KEY_VEC, N_ROLES, NOOP, SCREEN, VEC_KEY, G
+from .base import CELL, CLEAR, DECIDE, FAIL, KEY_VEC, N_ROLES, NOOP, POINT, SCREEN, VEC_KEY, G
 from .dodge import Dodge
 from .pong import Pong
 from .snake import Snake
@@ -52,9 +56,13 @@ class EnvConfig:
     rule_axis_swap: bool = True    # 키 축 교환(상하↔좌우) + 화면 90도 회전
     rule_features: bool = True     # 게임별 추가 기능 (퐁 좌우 이동·대시, 스네이크 대기, 탄막 슬로우)
     rule_prob: float = 0.5
+    # 클리어 조건 단계 (0: 퐁 1점·먹이 1·코인 1, 1: 2·3·3, 2: 3·5·5 = 원래 조건). 학습 중엔 커리큘럼이 바꾼다.
+    goal_level: int = 2
     # 보상
     step_penalty: float = -0.001
+    point_reward: float = 0.2      # 득점·먹이·코인 (실전에서만)
     clear_reward: float = 1.0
+    speed_bonus: float = 1.0       # 즉시 클리어하면 clear_reward × (1 + speed_bonus)
     fail_penalty: float = -0.2
 
 
@@ -129,7 +137,7 @@ class SessionEnv:
         name = self.cfg.games[int(self.rng.integers(len(self.cfg.games)))]
         cls = GAMES[name]
         self.rules = sample_rules(self.rng, self.cfg, cls)
-        self.game = cls(self.rng, self.rules.features)
+        self.game = cls(self.rng, self.rules.features, self.cfg.goal_level)
         self.mode = "demo" if self.rng.random() < self.cfg.demo_prob else "test"
         self.practice_t = self.real_t = self.fails = 0
         self.skipped = False
@@ -143,9 +151,18 @@ class SessionEnv:
         self.game.reset()
 
     def _record(self, cleared: bool) -> dict:
-        return {"game": self.game.name, "cleared": cleared, "clear_time": self.real_t if cleared else None,
+        total = self.practice_t + self.real_t
+        return {"game": self.game.name, "cleared": cleared, "clear_time": total if cleared else None,
+                "real_time": self.real_t if cleared else None,
                 "real_frames": self.real_t, "practice_frames": self.practice_t, "practice_mode": self.mode,
-                "skipped": self.skipped, "fails": self.fails, "rules": self.rules.describe()}
+                "skipped": self.skipped, "fails": self.fails, "rules": self.rules.describe(),
+                "goal_level": self.cfg.goal_level, "rule_prob": self.cfg.rule_prob}
+
+    def clear_bonus(self) -> float:
+        """빠를수록 큰 클리어 보상 (연습 프레임도 시간에 포함)."""
+        cfg = self.cfg
+        frac = (self.practice_t + self.real_t) / max(1, cfg.practice_frames + cfg.real_frames)
+        return cfg.clear_reward * (1.0 + cfg.speed_bonus * max(0.0, 1.0 - frac))
 
     # ------------------------------------------------------------------ 키 변환
     def canonical_move(self, key: int):
@@ -221,8 +238,10 @@ class SessionEnv:
             self.real_t += 1
             event = self.game.step(self.canonical_move(key), key == DECIDE)
             if event == CLEAR:
-                reward += cfg.clear_reward
+                reward += self.clear_bonus()
                 record = self._record(True)
+            elif event == POINT:
+                reward += cfg.point_reward
             elif event == FAIL:
                 reward += cfg.fail_penalty
                 self.fails += 1
@@ -239,8 +258,13 @@ class VecEnv:
     """SessionEnv n 개를 묶어 배치로 진행한다 (환경마다 독립된 게임·규칙·세션)."""
 
     def __init__(self, n: int, cfg: EnvConfig, seed: int = 0):
-        self.envs = [SessionEnv(cfg, seed * 100_003 + i) for i in range(n)]
+        self.cfg = dataclasses.replace(cfg)  # 커리큘럼이 바꿔도 원래 설정은 그대로
+        self.envs = [SessionEnv(self.cfg, seed * 100_003 + i) for i in range(n)]
         self.n = n
+
+    def set_stage(self, goal_level: int, rule_prob: float) -> None:
+        """다음에 시작하는 세션부터 클리어 조건 단계와 규칙 변형 확률을 바꾼다."""
+        self.cfg.goal_level, self.cfg.rule_prob = goal_level, rule_prob
 
     def observe(self) -> np.ndarray:
         return np.stack([e.render() for e in self.envs])

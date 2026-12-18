@@ -8,6 +8,7 @@
 * 기억 기록 (use_memory): 전이 (최근 K 프레임, 행동 → 다음 프레임) 을 모아
     프레임 임베딩 → 1번 레이어 어텐션(고정) → [RMSNorm → 기억_l → 잔차] x L → 최종 norm·이미지 헤드(고정)
   로 다음 프레임을 예측하는 MSE 로 Δ 만 기억 전용 Adam 으로 갱신한다 (NTP 와 같은 방식).
+  1번 레이어 어텐션 출력은 기억과 무관하므로, 행동을 고를 때의 순전파에서 그대로 받아 다시 계산하지 않는다.
 """
 from __future__ import annotations
 
@@ -95,18 +96,27 @@ class GameModel(nn.Module):
         return x + self.pos_emb
 
     # ------------------------------------------------------------------ 순전파
-    def forward(self, frames: torch.Tensor, actions: torch.Tensor, memory: MemoryState | None = None):
-        """반환: logits (B, 6), value (B,), patch_h (B, 64, d) 최근 프레임 패치의 최종 표현."""
+    def forward(self, frames: torch.Tensor, actions: torch.Tensor, memory: MemoryState | None = None,
+                return_write_input: bool = False):
+        """반환: logits (B, 6), value (B,), patch_h (B, 64, d) 최근 프레임 패치의 최종 표현
+        [, write_x (B, 64, d): 기억 기록 입력 = 1번 레이어 어텐션 직후의 최근 프레임 패치 토큰 (분리됨)]."""
         x = self.embed(frames, actions)
+        write_x = None
         for i, block in enumerate(self.blocks):
             delta = None
             if memory is not None:
                 delta = {k: v.detach() for k, v in memory.deltas[i].items()}
-            x = block(x, delta)
+            if i == 0 and return_write_input:
+                x = x + block.attn(block.attn_norm(x))
+                write_x = x[:, -1 - self.n_patches:-1].detach()
+                x = x + block.ffn(block.ffn_norm(x), delta)
+            else:
+                x = block(x, delta)
         x = self.norm(x)
         readout = x[:, -1]
         patch_h = x[:, -1 - self.n_patches:-1]
-        return self.policy_head(readout).float(), self.value_head(readout).float().squeeze(-1), patch_h
+        out = (self.policy_head(readout).float(), self.value_head(readout).float().squeeze(-1), patch_h)
+        return out + (write_x,) if return_write_input else out
 
     def predict_next(self, patch_h: torch.Tensor, action: torch.Tensor, detach_head: bool = False) -> torch.Tensor:
         """최근 프레임 패치 표현 + 실행한 행동 → 다음 프레임 (B, 4, 64, 64), [0, 1]."""
@@ -124,23 +134,27 @@ class GameModel(nn.Module):
         device = device or self.pos_emb.device
         return MemoryState.zeros([b.ffn.memory.shapes() for b in self.blocks], batch_size, device)
 
-    def memory_write(self, state: MemoryState, frames: torch.Tensor, actions: torch.Tensor,
-                     executed: torch.Tensor, next_frames: torch.Tensor, valid: torch.Tensor,
-                     steps: int | None = None) -> torch.Tensor:
+    @torch.no_grad()
+    def write_input(self, frames: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """기억 기록 입력만 계산: frames (B, K, 4, 64, 64), actions (B, K) → (B, 64, d)."""
+        b0 = self.blocks[0]
+        x = self.embed(frames, actions)
+        x = x + b0.attn(b0.attn_norm(x))
+        return x[:, -1 - self.n_patches:-1]
+
+    def memory_write(self, state: MemoryState, write_x: torch.Tensor, executed: torch.Tensor,
+                     next_frames: torch.Tensor, valid: torch.Tensor, steps: int | None = None) -> torch.Tensor:
         """환경마다 W 개 전이를 기억에 기록한다 (다음 프레임 예측, NTP 와 같은 방식).
 
-        frames (B, W, K, 4, 64, 64), actions (B, W, K), executed (B, W), next_frames (B, W, 4, 64, 64),
+        write_x (B, W, 64, d): 각 전이의 기록 입력 (forward(return_write_input=True) 또는 write_input()),
+        executed (B, W), next_frames (B, W, 4, 64, 64),
         valid (B, W) bool: 현재 세션에 속한 전이만 True (세션이 바뀌기 전 전이는 쓰지 않는다).
         반환: 환경별 예측 로스 (B,)
         """
         B, W = executed.shape
         steps = steps or self.cfg.memory_steps_per_write
-        b0 = self.blocks[0]
-        with torch.no_grad():
-            x = self.embed(frames.flatten(0, 1), actions.flatten(0, 1))  # (B*W, L, d)
-            x = x + b0.attn(b0.attn_norm(x))
-            # 기억 모델은 토큰별로만 동작하므로 최근 프레임 패치 토큰만 남겨 환경별로 묶는다
-            x = x[:, -1 - self.n_patches:-1].reshape(B, W * self.n_patches, -1).detach()
+        # 기억 모델은 토큰별로만 동작하므로 전이들의 패치 토큰을 환경별로 이어 붙인다
+        x = write_x.reshape(B, W * self.n_patches, -1).detach()
         act = executed.reshape(B * W)
         target = next_frames.reshape(B * W, *next_frames.shape[2:])
         weight = valid.float()
@@ -151,7 +165,7 @@ class GameModel(nn.Module):
             mse = (pred - target).pow(2).flatten(1).mean(1).view(B, W)
             return (mse * weight).sum(1) / denom
 
-        scaler = self.memory_scaler if fp16_autocast_active(frames.device.type) else None
+        scaler = self.memory_scaler if fp16_autocast_active(x.device.type) else None
         return write_memory(self.blocks, state, x, predict_loss, self.memory_optimizer, scaler, steps,
                             active=valid.any(1))
 

@@ -1,4 +1,4 @@
-"""A2C 학습 루프 (+ 다음 프레임 예측 보조 로스, 기억 신경망 온라인 기록).
+"""A2C 학습 루프 (+ 다음 프레임 예측 보조 로스, 기억 신경망 온라인 기록, 커리큘럼).
 
 한 업데이트
 -----------
@@ -9,14 +9,14 @@ for t in rollout_len:
     세션이 바뀐 환경은 기억을 기본값으로 초기화
 GAE 로 이점 계산 → 정책·가치·엔트로피·보조 로스로 메인 파라미터 갱신 (Muon + AdamW)
 
-같은 루프를 '평가'(메인 파라미터 고정, 기억만 갱신)에도 쓴다: Runner(train=False).
+같은 루프를 '평가'(메인 파라미터 고정, 기억만 갱신)와 플레이 영상에도 쓴다: Runner.
 """
 from __future__ import annotations
 
 import math
 import os
 import time
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import nullcontext
 
 import numpy as np
@@ -36,17 +36,27 @@ def resolve_device(name: str) -> str:
     return name
 
 
+def bf16_native() -> bool:
+    """GPU 가 bf16 을 하드웨어로 지원하는지 (Ampere 이상).  T4 등은 에뮬레이션이라 매우 느리다."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
 def resolve_dtype(name: str, device: str) -> torch.dtype:
     if name == "auto":
         if device == "cuda":
-            return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            return torch.bfloat16 if bf16_native() else torch.float16
         return torch.float32  # CPU 는 fp32 가 가장 빠르고 안전
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[name]
     if device != "cuda" and dtype == torch.float16:
         return torch.bfloat16
-    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if device == "cuda" and dtype == torch.bfloat16 and not bf16_native():
+        print("[dtype] 이 GPU 는 bf16 을 하드웨어로 지원하지 않아 float16 을 씁니다.")
         return torch.float16
     return dtype
+
+
+def autocast_ctx(dtype: torch.dtype, device: str):
+    return nullcontext() if dtype == torch.float32 else torch.autocast(device_type=device, dtype=dtype)
 
 
 class SessionMetrics:
@@ -83,8 +93,50 @@ class SessionMetrics:
         return self.summarize(list(self.records))
 
 
+class Curriculum:
+    """(클리어 조건 단계, 규칙 변형 확률) 단계를 클리어율에 따라 올린다."""
+
+    def __init__(self, cfg: RLConfig, stage: int = 0):
+        env, tc = cfg.env, cfg.train
+        stages = [(g, 0.0) for g in range(env.goal_level + 1)]
+        if env.rule_prob > 0:
+            stages += [(env.goal_level, env.rule_prob / 2), (env.goal_level, env.rule_prob)]
+        self.stages = stages if tc.curriculum else [(env.goal_level, env.rule_prob)]
+        self.stage = min(stage, len(self.stages) - 1)
+        self.window, self.threshold = tc.curriculum_window, tc.curriculum_threshold
+        self.recent: deque = deque(maxlen=self.window)
+
+    @property
+    def current(self) -> tuple[int, float]:
+        return self.stages[self.stage]
+
+    def update(self, records: list[dict]) -> bool:
+        """이번 단계 설정으로 시작한 세션만 센다.  단계가 올라가면 True."""
+        g, p = self.current
+        self.recent.extend(r["cleared"] for r in records if r["goal_level"] == g and r["rule_prob"] == p)
+        if (self.stage + 1 < len(self.stages) and len(self.recent) == self.window
+                and np.mean(self.recent) >= self.threshold):
+            self.stage += 1
+            self.recent.clear()
+            return True
+        return False
+
+    def describe(self) -> str:
+        g, p = self.current
+        return f"단계 {self.stage + 1}/{len(self.stages)} (클리어 조건 {g}, 규칙 {p:.2f})"
+
+
+def apply_stage(cfg: RLConfig, ck: dict, which: str) -> str:
+    """평가·영상의 환경 단계: final = 설정의 최종 단계(원래 클리어 조건·규칙), current = 체크포인트의 커리큘럼 단계."""
+    if which == "final":
+        return f"최종 단계 (클리어 조건 {cfg.env.goal_level}, 규칙 {cfg.env.rule_prob:.2f})"
+    cur = Curriculum(cfg, ck.get("curriculum_stage", 0))
+    cfg.env.goal_level, cfg.env.rule_prob = cur.current
+    return "학습 중 " + cur.describe()
+
+
 class Runner:
-    """환경 + 관측 기록(최근 K 프레임) + 기억 상태를 들고 롤아웃을 진행한다."""
+    """환경 + 관측 기록(최근 K 프레임) + 기억 상태를 들고 진행한다."""
 
     def __init__(self, model: GameModel, cfg: RLConfig, device: str, ctx, n_envs: int, seed: int,
                  memory_writes: bool = True):
@@ -98,34 +150,41 @@ class Runner:
         self.use_memory = model.cfg.use_memory
         self.memory_writes = memory_writes and self.use_memory
         self.memory = model.init_memory_state(n_envs, device) if self.use_memory else None
-        self._buf: list[tuple] = []           # 기억 기록용 전이 버퍼
+        self._buf: list[tuple] = []           # 기억 기록용 전이 버퍼 (기록 입력, 실행된 행동, 다음 프레임)
         self._valid_from = torch.zeros(n_envs, dtype=torch.long, device=device)  # 버퍼에서 현재 세션 시작 위치
+        self._write_x = None
         self.frame_count = 0
         self.write_losses: list[float] = []
+        self.timing: dict[str, float] = defaultdict(float)
 
     def act(self, grad: bool, greedy: bool = False):
+        t = time.perf_counter()
         with (nullcontext() if grad else torch.no_grad()), self.ctx:
-            logits, value, patch_h = self.model(self.frames, self.actions, self.memory)
+            out = self.model(self.frames, self.actions, self.memory, return_write_input=self.memory_writes)
+        logits, value, patch_h = out[:3]
+        self._write_x = out[3] if self.memory_writes else None
         dist = torch.distributions.Categorical(logits=logits)
         action = logits.argmax(-1) if greedy else dist.sample()
+        self.timing["act"] += time.perf_counter() - t
         return action, dist, value, patch_h
 
     def step_env(self, action: torch.Tensor):
+        """act() 직후에 호출한다 (그때 계산한 기억 기록 입력을 쓴다)."""
+        t = time.perf_counter()
         obs, reward, executed, new_session, records = self.env.step(action.cpu().numpy())
+        self.timing["env"] += time.perf_counter() - t
         obs = torch.from_numpy(obs).to(self.device)
         executed_t = torch.from_numpy(executed).to(self.device)
         new_t = torch.from_numpy(new_session).to(self.device)
-        prev_frames, prev_actions = self.frames, self.actions.clone()
-        # 기억 기록용 전이 (현재 K 프레임, 행동 이력, 실행된 행동 → 다음 프레임)
         if self.memory_writes:
-            self._buf.append((prev_frames, prev_actions, executed_t, obs))
+            self._buf.append((self._write_x, executed_t, obs))
         # 관측 기록 갱신: 마지막 프레임의 행동을 채우고 한 칸 민다
         acts = self.actions.clone()
         acts[:, -1] = executed_t
         self.actions = torch.cat([acts[:, 1:], torch.full_like(acts[:, :1], UNKNOWN_ACTION)], dim=1)
         self.frames = torch.cat([self.frames[:, 1:], obs[:, None]], dim=1)
         self.frame_count += 1
-        if self.use_memory and bool(new_t.any()):
+        if self.use_memory and bool(new_session.any()):
             self.memory.reset_rows(new_t)                      # 새 세션 → 기억은 기본값
             self._valid_from[new_t] = len(self._buf)           # 이전 세션의 전이는 기록하지 않음
         if self.memory_writes and len(self._buf) >= self.cfg.train.memory_write_every:
@@ -135,18 +194,19 @@ class Runner:
     def flush_memory(self) -> None:
         if not self._buf:
             return
-        frames = torch.stack([b[0] for b in self._buf], 1)
-        actions = torch.stack([b[1] for b in self._buf], 1)
-        executed = torch.stack([b[2] for b in self._buf], 1)
-        nxt = torch.stack([b[3] for b in self._buf], 1)
+        t = time.perf_counter()
+        write_x = torch.stack([b[0] for b in self._buf], 1)
+        executed = torch.stack([b[1] for b in self._buf], 1)
+        nxt = torch.stack([b[2] for b in self._buf], 1)
         W = len(self._buf)
         valid = torch.arange(W, device=self.device)[None, :] >= self._valid_from[:, None]
         if bool(valid.any()):
             with self.ctx:
-                loss = self.model.memory_write(self.memory, frames, actions, executed, nxt, valid)
+                loss = self.model.memory_write(self.memory, write_x, executed, nxt, valid)
             self.write_losses.append(float(loss[valid.any(1)].mean()))
         self._buf.clear()
         self._valid_from.zero_()
+        self.timing["mem"] += time.perf_counter() - t
 
 
 def save_checkpoint(path: str, model, opt, scaler, update: int, cfg: RLConfig, extra: dict) -> None:
@@ -157,13 +217,19 @@ def save_checkpoint(path: str, model, opt, scaler, update: int, cfg: RLConfig, e
     os.replace(tmp, path)
 
 
+def fmt(x: float, spec: str) -> str:
+    return "-" if x is None or (isinstance(x, float) and math.isnan(x)) else format(x, spec)
+
+
 def train(cfg: RLConfig) -> None:
     tc = cfg.train
     torch.manual_seed(tc.seed)
     np.random.seed(tc.seed)
+    if tc.threads > 0:
+        torch.set_num_threads(tc.threads)
     device = resolve_device(tc.device)
     dtype = resolve_dtype(tc.dtype, device)
-    ctx = nullcontext() if dtype == torch.float32 else torch.autocast(device_type=device, dtype=dtype)
+    ctx = autocast_ctx(dtype, device)
     scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
     if device == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -172,7 +238,7 @@ def train(cfg: RLConfig) -> None:
     opt = build_optimizer(model, tc, device)
     ensure_dir(tc.out_dir)
     ckpt_path = os.path.join(tc.out_dir, "ckpt.pt")
-    update = 0
+    update, stage = 0, 0
     history: list[dict] = []
     if tc.resume and os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -182,18 +248,23 @@ def train(cfg: RLConfig) -> None:
             scaler.load_state_dict(ck["scaler"])
         update = ck["update"]
         history = ck.get("history", [])
+        stage = ck.get("curriculum_stage", 0)
         print(f"[resume] {ckpt_path} update={update}")
     cfg.save(os.path.join(tc.out_dir, "config.json"))
 
     runner = Runner(model, cfg, device, ctx, tc.n_envs, seed=tc.seed * 7919 + update)
+    curriculum = Curriculum(cfg, stage)
+    runner.env.set_stage(*curriculum.current)
     metrics = SessionMetrics(tc.metrics_window)
     kind = "기억 신경망" if cfg.model.use_memory else "비교(기억 없음)"
     print(f"[model] {kind} | params {model.num_params() / 1e6:.2f}M | device={device} dtype={dtype} "
-          f"| envs {tc.n_envs} x rollout {tc.rollout_len}")
+          f"threads={torch.get_num_threads()} | envs {tc.n_envs} x rollout {tc.rollout_len}")
+    print(f"[curriculum] {curriculum.describe()}")
 
     model.train()
     t0 = t_start = time.time()
     frames0 = 0
+    learn_time = 0.0
     while update < tc.total_updates:
         opt.set_lr_scale(lr_scale(update, tc.warmup_updates, tc.total_updates, tc.min_lr_ratio))
         logps, values, ents, rewards, aux = [], [], [], [], []
@@ -201,6 +272,9 @@ def train(cfg: RLConfig) -> None:
             action, dist, value, patch_h = runner.act(grad=True)
             reward, executed, obs, records = runner.step_env(action)
             metrics.add(records)
+            if curriculum.update(records):
+                runner.env.set_stage(*curriculum.current)
+                print(f"[curriculum] update {update}: {curriculum.describe()} 로 올라감", flush=True)
             with ctx:
                 pred = model.predict_next(patch_h, executed)
             aux.append(F.mse_loss(pred, obs))
@@ -208,6 +282,7 @@ def train(cfg: RLConfig) -> None:
             ents.append(dist.entropy())
             values.append(value)
             rewards.append(reward)
+        t_learn = time.perf_counter()
         with torch.no_grad():
             _, _, last_value, _ = runner.act(grad=False)
         values_t = torch.stack(values)                               # (T, N)
@@ -244,25 +319,33 @@ def train(cfg: RLConfig) -> None:
         opt.zero_grad(set_to_none=True)
         moe = model.update_router_biases()
         update += 1
+        learn_time += time.perf_counter() - t_learn
 
         if update % tc.log_interval == 0 or update == 1:
             dt = time.time() - t0
             fps = (runner.frame_count - frames0) * tc.n_envs / max(dt, 1e-9)
-            t0, frames0 = time.time(), runner.frame_count
+            tm = {k: v / max(dt, 1e-9) for k, v in runner.timing.items()}
+            tm["learn"] = learn_time / max(dt, 1e-9)
+            t0, frames0, learn_time = time.time(), runner.frame_count, 0.0
+            runner.timing.clear()
             s = metrics.summary()
             wl = runner.write_losses[-20:]
             row = {"update": update, "frames": runner.frame_count * tc.n_envs, "sessions": metrics.total,
+                   "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
                    "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
-                   "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None, **s}
+                   "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
+                   "fps": fps, "time_share": tm, **s}
             history.append(row)
             msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
                    f"v {vf_loss.item():.4f} ent {ent.item():.2f} aux {aux_loss.item():.4f}"
                    + (f" mem {row['mem_write_mse']:.4f}" if wl else "")
-                   + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}")
+                   + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
+                   + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
+            msg += f"\n           {curriculum.describe()} | 세션 {metrics.total}"
             if s:
-                msg += (f"\n           클리어율 {s['clear_rate']:.2f} 클리어시간 {s['clear_time']:.0f} "
+                msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어시간 {fmt(s['clear_time'], '.0f')} "
                         f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f | "
-                        + " ".join(f"{g} {s.get(g + '/clear_rate', float('nan')):.2f}/{s.get(g + '/clear_time', float('nan')):.0f}"
+                        + " ".join(f"{g} {fmt(s.get(g + '/clear_rate'), '.2f')}/{fmt(s.get(g + '/clear_time'), '.0f')}"
                                    for g in cfg.env.games))
             print(msg, flush=True)
             if not math.isfinite(loss.item()):
@@ -270,7 +353,8 @@ def train(cfg: RLConfig) -> None:
 
         timed_out = tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600
         if update % tc.save_interval == 0 or update == tc.total_updates or timed_out:
-            save_checkpoint(ckpt_path, model, opt, scaler, update, cfg, {"history": history})
+            save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
+                            {"history": history, "curriculum_stage": curriculum.stage})
         if timed_out:
             print(f"[time] 시간 제한 도달: update {update} 저장 후 종료")
             return
@@ -281,11 +365,10 @@ def train(cfg: RLConfig) -> None:
 def evaluate(model: GameModel, cfg: RLConfig, sessions: int, n_envs: int, seed: int, device: str,
              memory_writes: bool = True, greedy: bool = False, max_frames: int | None = None) -> dict:
     """메인 파라미터는 고정하고(학습 없음), 기억 신경망만 온라인으로 갱신하며 플레이한다.
-    memory_writes=False 이면 기억도 기본값으로 고정 (기억 효과 확인용)."""
+    memory_writes=False 이면 기억도 기본값으로 고정 (기억 효과 확인용).  환경은 cfg.env 그대로 (커리큘럼 없음)."""
     dtype = resolve_dtype(cfg.train.dtype, device)
-    ctx = nullcontext() if dtype == torch.float32 else torch.autocast(device_type=device, dtype=dtype)
     model.eval()
-    runner = Runner(model, cfg, device, ctx, n_envs, seed=seed, memory_writes=memory_writes)
+    runner = Runner(model, cfg, device, autocast_ctx(dtype, device), n_envs, seed=seed, memory_writes=memory_writes)
     records: list[dict] = []
     max_frames = max_frames or sessions * (cfg.env.practice_frames + cfg.env.real_frames + 50) // n_envs + 1000
     for _ in range(max_frames):
@@ -296,4 +379,5 @@ def evaluate(model: GameModel, cfg: RLConfig, sessions: int, n_envs: int, seed: 
             break
     summary = SessionMetrics.summarize(records[:sessions])
     summary["memory_writes"] = memory_writes and model.cfg.use_memory
+    summary["goal_level"], summary["rule_prob"] = cfg.env.goal_level, cfg.env.rule_prob
     return summary

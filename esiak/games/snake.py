@@ -1,4 +1,4 @@
-"""스네이크: 먹이 5 개를 먹으면 클리어, 벽이나 몸에 부딪히면 실패.
+"""스네이크: 먹이 goal 개(기본 5)를 먹으면 클리어, 벽이나 몸에 부딪히면 실패.
 
 * 머리 = PLAYER, 몸통 = HAZARD, 먹이 = GOAL, 벽 = WALL.
 * 반대 방향 키는 무시된다.  키를 누르지 않으면 현재 방향으로 계속 간다.
@@ -11,9 +11,8 @@ from collections import deque
 
 import numpy as np
 
-from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, G, Game, blank, border
+from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, POINT, G, Game, blank, border
 
-FOOD_TO_CLEAR = 5
 START_LEN = 3
 WAIT_COOLDOWN = 3
 DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
@@ -22,6 +21,7 @@ DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 class Snake(Game):
     name = "snake"
     FEATURES = ("wait",)
+    GOALS = (1, 3, 5)
 
     def reset(self) -> None:
         cy, cx = G // 2, G // 2
@@ -55,12 +55,17 @@ class Snake(Game):
         self.body.appendleft(head)
         if grow:
             self.eaten += 1
-            if self.eaten >= FOOD_TO_CLEAR:
+            if self.eaten >= self.goal:
                 return CLEAR
             self._place_food()
+            return POINT
         else:
             self.body.pop()
         return None
+
+    @property
+    def progress(self) -> int:
+        return self.eaten
 
     def roles(self):
         g = border(blank())

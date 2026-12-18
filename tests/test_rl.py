@@ -4,10 +4,10 @@ import os
 import numpy as np
 import torch
 
-from esiak.games import EnvConfig, SessionEnv, VecEnv
-from esiak.games.base import DECIDE, KEY_VEC, NOOP
+from esiak.games import GAMES, EnvConfig, SessionEnv, VecEnv
+from esiak.games.base import CLEAR, DECIDE, KEY_VEC, NOOP, POINT
 from esiak.model.memory import MemoryAdam, MemoryState
-from esiak.rl.a2c import Runner, evaluate, train
+from esiak.rl.a2c import Curriculum, Runner, evaluate, resolve_dtype, train
 from esiak.rl.config import RLConfig, parse_rl_config
 from esiak.rl.model import GameModel
 
@@ -115,16 +115,17 @@ def test_memory_write_reduces_prediction_loss():
     cfg.model.memory_lr = 1e-2
     m = GameModel(cfg.model, cfg.vision)
     B, W, K = 2, 4, cfg.vision.frames
-    frames = torch.rand(B, W, K, 4, 64, 64)
-    acts = torch.zeros(B, W, K, dtype=torch.long)
+    frames = torch.rand(B * W, K, 4, 64, 64)
+    acts = torch.zeros(B * W, K, dtype=torch.long)
+    wx = m.write_input(frames, acts).view(B, W, m.n_patches, -1)
     exe = torch.zeros(B, W, dtype=torch.long)
     nxt = torch.rand(B, W, 4, 64, 64)
     valid = torch.ones(B, W, dtype=torch.bool)
     valid[1] = False                              # 2번째 환경은 기록하지 않음
     st = m.init_memory_state(B)
-    first = m.memory_write(st, frames, acts, exe, nxt, valid)
+    first = m.memory_write(st, wx, exe, nxt, valid)
     for _ in range(10):
-        last = m.memory_write(st, frames, acts, exe, nxt, valid)
+        last = m.memory_write(st, wx, exe, nxt, valid)
     assert last[0] < first[0]
     assert st.steps.tolist() == [11, 0] and torch.all(st.deltas[0]["w1"][1] == 0)
 
@@ -163,3 +164,82 @@ def test_a2c_train_resume_and_eval(tmp_path, capsys):
         res = evaluate(m, loaded, sessions=2, n_envs=2, seed=0, device="cpu")
         assert res["sessions"] == 2 and 0.0 <= res["clear_rate"] <= 1.0
         json.dumps(res)
+
+
+# ---------------------------------------------------------------- 보상 / 커리큘럼 / 영상
+def test_goal_levels_and_point_events():
+    rng = np.random.default_rng(0)
+    for name, cls in GAMES.items():
+        assert cls(rng, goal_level=0).goal == 1 and cls(rng).goal == cls.GOALS[-1]
+    # 스네이크: 먹이 바로 앞에 두고 먹으면 POINT, 목표에 도달하면 CLEAR
+    g = GAMES["snake"](rng, goal_level=1)          # 먹이 3 개
+    events = []
+    for _ in range(3):
+        hy, hx = g.body[0]
+        g.food = (hy, hx + 1)
+        events.append(g.step((0, 1), False))
+    assert events == [POINT, POINT, CLEAR] and g.progress == 3
+
+
+def test_speed_bonus_and_point_reward():
+    cfg = EnvConfig(practice_frames=10, real_frames=100, rule_prob=0.0, games=("snake",), goal_level=0,
+                    clear_reward=1.0, speed_bonus=1.0, point_reward=0.2)
+    env = SessionEnv(cfg, seed=0)
+    env.step(NOOP), env.step(NOOP)
+    for _ in range(4):
+        env.step(NOOP)                               # 연습 4 프레임 (테스트/시범 무관하게 시간에 포함)
+    env.step(DECIDE)                                 # 실전으로
+    hy, hx = env.game.body[0]
+    env.game.dir = (0, 1)
+    env.game.food = (hy, hx + 1)
+    _, reward, _, new, rec = env.step(NOOP)          # 실전 1 프레임 만에 클리어
+    total = rec["practice_frames"] + rec["real_frames"]
+    assert rec["cleared"] and rec["clear_time"] == total and new
+    assert abs(reward - (cfg.step_penalty + 1.0 * (1 + 1.0 * (1 - total / 110)))) < 1e-6
+    # 중간 목표
+    cfg.goal_level = 2
+    env = SessionEnv(cfg, seed=1)
+    env.step(NOOP), env.step(NOOP), env.step(DECIDE)
+    hy, hx = env.game.body[0]
+    env.game.dir = (0, 1)
+    env.game.food = (hy, hx + 1)
+    _, reward, _, _, rec = env.step(NOOP)
+    assert rec is None and abs(reward - (cfg.step_penalty + 0.2)) < 1e-6
+
+
+def test_curriculum_stages_and_vecenv_stage():
+    cfg = tiny_rl_cfg()
+    cfg.train.curriculum_window = 4
+    cur = Curriculum(cfg)
+    assert cur.stages == [(0, 0.0), (1, 0.0), (2, 0.0), (2, 0.25), (2, 0.5)]
+    rec = lambda c, g=0, p=0.0: {"cleared": c, "goal_level": g, "rule_prob": p}
+    assert not cur.update([rec(True)] * 3 + [rec(True, 1)])     # 다른 단계 세션은 세지 않음
+    assert cur.update([rec(True)]) and cur.current == (1, 0.0)
+    assert not cur.update([rec(False, 1)] * 4)
+    venv = VecEnv(2, cfg.env, seed=0)
+    venv.set_stage(0, 0.0)
+    assert cfg.env.goal_level == 2 and venv.envs[0].cfg.goal_level == 0   # 원래 설정은 그대로
+    cfg.train.curriculum = False
+    assert Curriculum(cfg).stages == [(2, 0.5)]
+
+
+def test_dtype_selection_cpu():
+    assert resolve_dtype("auto", "cpu") == torch.float32
+    assert resolve_dtype("float16", "cpu") == torch.bfloat16
+
+
+def test_play_video(tmp_path):
+    from PIL import Image
+
+    from esiak.rl.video import record_session, save_gif
+    cfg = tiny_rl_cfg()
+    cfg.env.practice_frames, cfg.env.real_frames = 5, 12
+    m = GameModel(cfg.model, cfg.vision)
+    frames, rec = record_session(m, cfg, "cpu", seed=0, scale=2)
+    assert rec is not None and len(frames) >= 12 and len({f.size for f in frames}) == 1
+    path = tmp_path / "play.gif"
+    save_gif(frames, str(path), fps=4)  # GIF 는 1/100 초 단위
+    im = Image.open(path)
+    assert im.n_frames == len(frames) and im.info["duration"] == 250
+    real, _ = record_session(m, cfg, "cpu", seed=0, scale=2, real_only=True, skip_sessions=1)
+    assert 0 < len(real) <= 13

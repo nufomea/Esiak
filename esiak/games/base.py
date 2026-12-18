@@ -24,8 +24,8 @@ KEY_NAMES = ["없음", "상", "하", "좌", "우", "결정"]
 KEY_VEC = {UP: (-1, 0), DOWN: (1, 0), LEFT: (0, -1), RIGHT: (0, 1)}
 VEC_KEY = {v: k for k, v in KEY_VEC.items()}
 
-# 게임 이벤트
-CLEAR, FAIL = "clear", "fail"
+# 게임 이벤트: 클리어 / 실패 / 중간 목표 달성(득점·먹이·코인)
+CLEAR, FAIL, POINT = "clear", "fail", "point"
 
 
 class Game:
@@ -33,9 +33,11 @@ class Game:
 
     name = "base"
     FEATURES: tuple[str, ...] = ()  # 세션마다 무작위로 켜지는 추가 기능
+    GOALS: tuple[int, ...] = (1,)   # 커리큘럼 단계별 클리어 조건 (마지막이 원래 조건)
 
-    def __init__(self, rng: np.random.Generator, features: dict[str, bool] | None = None):
+    def __init__(self, rng: np.random.Generator, features: dict[str, bool] | None = None, goal_level: int = -1):
         self.rng = rng
+        self.goal = self.GOALS[min(goal_level, len(self.GOALS) - 1)]  # 클리어에 필요한 득점·먹이·코인 수
         self.features = {f: False for f in self.FEATURES}
         if features:
             self.features.update(features)
@@ -45,7 +47,12 @@ class Game:
         raise NotImplementedError
 
     def step(self, move: tuple[int, int] | None, decide: bool) -> str | None:
-        """한 프레임 진행. 반환: CLEAR / FAIL / None."""
+        """한 프레임 진행. 반환: CLEAR / FAIL / POINT(중간 목표) / None."""
+        raise NotImplementedError
+
+    @property
+    def progress(self) -> int:
+        """지금까지 달성한 득점·먹이·코인 수."""
         raise NotImplementedError
 
     def roles(self) -> np.ndarray:

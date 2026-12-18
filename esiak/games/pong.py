@@ -1,6 +1,6 @@
 """퐁: 오른쪽 패들(플레이어) vs 왼쪽 패들(스크립트 상대).
 
-* 공을 상대 뒤로 보내면 1점, 3점이면 클리어.  공을 놓치면 실패.
+* 공을 상대 뒤로 보내면 1점, goal 점(기본 3)이면 클리어.  공을 놓치면 실패.
 * 패들 가장자리로 받으면 공이 비스듬히(vy=±1) 튄다.  상대는 3 프레임에 1 칸만 움직여 비스듬한 공을 놓친다.
 * 기능 (세션마다 무작위):
     horizontal — 좌/우 키로 패들이 앞뒤(x)로도 움직인다 (오른쪽 절반 안에서).
@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, WALL, G, Game, blank
+from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, POINT, WALL, G, Game, blank
 
 PADDLE_H = 6
 PLAYER_X = G - 3
 OPP_X = 2
 MIN_PLAYER_X = G // 2 + 2
-POINTS_TO_CLEAR = 3
 OPP_PERIOD = 3
 DASH_DIST, DASH_COOLDOWN = 3, 8
 
@@ -24,6 +23,7 @@ DASH_DIST, DASH_COOLDOWN = 3, 8
 class Pong(Game):
     name = "pong"
     FEATURES = ("horizontal", "dash")
+    GOALS = (1, 2, 3)
 
     def reset(self) -> None:
         self.score = 0
@@ -80,9 +80,10 @@ class Pong(Game):
 
         if self.bx <= 0:
             self.score += 1
-            if self.score >= POINTS_TO_CLEAR:
+            if self.score >= self.goal:
                 return CLEAR
             self._serve()
+            return POINT
         elif self.bx >= G - 1:
             return FAIL
         return None
@@ -94,6 +95,10 @@ class Pong(Game):
         if offset >= PADDLE_H - 2:
             return 1
         return 0
+
+    @property
+    def progress(self) -> int:
+        return self.score
 
     def roles(self):
         g = blank()

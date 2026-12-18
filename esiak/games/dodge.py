@@ -1,4 +1,4 @@
-"""탄막 피하기: 위에서 쏟아지는 탄을 피하며 코인 5 개를 모으면 클리어, 탄에 맞으면 실패.
+"""탄막 피하기: 위에서 쏟아지는 탄을 피하며 코인 goal 개(기본 5)를 모으면 클리어, 탄에 맞으면 실패.
 
 * 플레이어 = 2x2 PLAYER, 탄 = HAZARD, 코인 = GOAL, 벽 = WALL.
 * 기능 (세션마다 무작위):
@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, G, Game, blank, border
+from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, POINT, G, Game, blank, border
 
-COINS_TO_CLEAR = 5
 SPAWN_PROB = 0.3
 AIMED_PROB = 0.25
 SLOW_FRAMES, SLOW_COOLDOWN = 24, 60
@@ -20,6 +19,7 @@ P = 2  # 플레이어 크기
 class Dodge(Game):
     name = "dodge"
     FEATURES = ("slow",)
+    GOALS = (1, 3, 5)
 
     def reset(self) -> None:
         self.py, self.px = G - 6, G // 2 - 1
@@ -78,10 +78,15 @@ class Dodge(Game):
         cy, cx = self.coin
         if self.py <= cy < self.py + P and self.px <= cx < self.px + P:
             self.coins += 1
-            if self.coins >= COINS_TO_CLEAR:
+            if self.coins >= self.goal:
                 return CLEAR
             self._place_coin()
+            return POINT
         return None
+
+    @property
+    def progress(self) -> int:
+        return self.coins
 
     def roles(self):
         g = border(blank())

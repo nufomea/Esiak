@@ -35,8 +35,15 @@ class RLTrainConfig:
     adamw_eps: float = 1e-8
     adamw_weight_decay: float = 0.0
     grad_clip: float = 1.0
-    dtype: str = "auto"             # auto | bfloat16 | float16 | float32
+    dtype: str = "auto"             # auto (bf16 하드웨어 지원 GPU: bf16, 그 밖의 GPU: fp16, CPU: fp32) | bfloat16 | float16 | float32
     device: str = "auto"            # auto | cuda | cpu
+    threads: int = 0                # CPU 연산 스레드 수 (0: PyTorch 기본값)
+    # 커리큘럼: 클리어 조건 단계(goal_level)를 0 → env.goal_level 까지 올린 뒤 규칙 변형 확률을
+    # env.rule_prob 의 절반 → env.rule_prob 로 올린다.  각 단계에서 curriculum_window 세션의 클리어율이
+    # curriculum_threshold 이상이면 다음 단계로.
+    curriculum: bool = True
+    curriculum_threshold: float = 0.5
+    curriculum_window: int = 200
     seed: int = 0
     log_interval: int = 50
     save_interval: int = 1000
@@ -118,3 +125,21 @@ def parse_rl_config(argv=None, description: str = "") -> tuple[RLConfig, argpars
         cfg.model.n_shared_experts = max(1, cfg.model.memory_hidden // cfg.model.expert_hidden)
     args.rest = rest
     return cfg, args
+
+
+def apply_env_overrides(cfg: RLConfig, tokens: list[str]) -> None:
+    """`--필드 값` 목록으로 환경 설정(cfg.env)을 덮어쓴다 (평가·영상 스크립트용)."""
+    fields = {f.name: f for f in dataclasses.fields(cfg.env)}
+    it = iter(tokens)
+    for tok in it:
+        name = tok[2:] if tok.startswith("--") else None
+        if name not in fields:
+            raise SystemExit(f"알 수 없는 인자: {tok}  (환경 설정 필드: {', '.join(fields)})")
+        try:
+            raw = next(it)
+        except StopIteration:
+            raise SystemExit(f"{tok} 의 값이 없습니다")
+        if name == "games":
+            setattr(cfg.env, name, tuple(raw.split(",")))
+        else:
+            setattr(cfg.env, name, _parse(fields[name], getattr(cfg.env, name), raw))

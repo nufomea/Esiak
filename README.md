@@ -16,11 +16,11 @@
 
 32×32 격자를 2배 확대해 64×64 로 렌더합니다.
 
-| 게임 | 클리어 | 실패 | 결정 키 (기능이 켜진 세션에서만) |
+| 게임 | 클리어 (커리큘럼 단계 0 / 1 / 2=원래) | 실패 | 결정 키 (기능이 켜진 세션에서만) |
 |---|---|---|---|
-| pong | 스크립트 상대에게 3점 | 공을 놓침 | 대시 (공 쪽으로 3칸, 쿨다운 8) |
-| snake | 먹이 5개 | 벽/몸 충돌 | 대기 (한 번 멈춤, 쿨다운 3) |
-| dodge (탄막 피하기) | 코인 5개 | 탄에 맞음 | 탄 느리게 (24프레임, 쿨다운 60) |
+| pong | 스크립트 상대에게 1 / 2 / 3점 | 공을 놓침 | 대시 (공 쪽으로 3칸, 쿨다운 8) |
+| snake | 먹이 1 / 3 / 5개 | 벽/몸 충돌 | 대기 (한 번 멈춤, 쿨다운 3) |
+| dodge (탄막 피하기) | 코인 1 / 3 / 5개 | 탄에 맞음 | 탄 느리게 (24프레임, 쿨다운 60) |
 
 ## 세션 (`esiak/games/session.py`)
 
@@ -28,14 +28,32 @@
 - **반투명 화면** (알파 0.5) = 연습 단계 (`practice_frames`). 무작위로 교과서 플레이(코딩된 시범, 모델은 실행된
   키를 본다) 또는 직접 시험 플레이. 이 단계에서 결정 키를 누르면 바로 실전으로 넘어간다.
 - **실전** (알파 1). 클리어하면 바로 검은 화면 → 다음 게임. 실패하면 **흰 화면** 후 재시작하고 타이머는 계속 흐른다.
-  `real_frames` 를 넘기면 실패로 기록. 클리어 시간 = 실전 시작부터 클리어까지의 프레임 수.
+  `real_frames` 를 넘기면 실패로 기록.
+- **클리어 시간 = 연습 프레임 + 실전 프레임**. 연습을 오래 볼수록 클리어 시간과 보상에서 불리하므로,
+  연습을 언제 끝낼지(결정 키)도 모델이 판단한다. 연습은 최대 `practice_frames` 프레임.
 - 규칙 변형 (각각 `rule_prob` 확률): 입력 반전(상하/좌우), 출력(키) 반전, 색 변경, 축 교환(키 축 교환 +
   화면 90° 회전), 기능 추가 (pong 좌우 이동·대시, snake 대기, dodge 느리게).
-- 보상: 프레임당 `step_penalty` -0.001, 클리어 +1, 실패 -0.2.
+- 보상 (실전): 프레임당 `step_penalty` -0.001, 득점·먹이·코인 `point_reward` +0.2, 실패 -0.2,
+  클리어 = `clear_reward × (1 + speed_bonus × (1 − 클리어 시간 / (practice_frames + real_frames)))`
+  (기본: 즉시 클리어 2.0 → 제한 시간 직전 1.0, 빠를수록 큼).
+
+## 커리큘럼 (`esiak/rl/a2c.py` 의 `Curriculum`)
+
+학습은 쉬운 단계에서 시작해, 각 단계에서 최근 `curriculum_window`(200) 세션의 클리어율이
+`curriculum_threshold`(0.5) 이상이면 다음 단계로 올라간다 (체크포인트에 저장되어 이어서 학습할 때도 유지).
+
+| 단계 | 1 | 2 | 3 | 4 | 5 (최종) |
+|---|---|---|---|---|---|
+| 클리어 조건 (`goal_level`) | 0 (1·1·1) | 1 (2·3·3) | 2 (3·5·5) | 2 | 2 |
+| 규칙 변형 확률 | 0 | 0 | 0 | `rule_prob`/2 | `rule_prob` (0.5) |
+
+`--curriculum false` 이면 처음부터 최종 단계로 학습한다. 평가는 기본으로 최종 단계, 영상은 기본으로 학습 중인 단계를 쓴다
+(`--env_stage final|current`).
 
 ## 모델 (`esiak/rl/model.py`)
 
 pre-norm 블록 (RMSNorm, 양방향 MHA, SwiGLU Zero Expert MoE), Muon+AdamW.
+정밀도: CPU 는 fp32, bf16 하드웨어 지원 GPU(Ampere 이상)는 bf16, T4 등 그 밖의 GPU 는 fp16.
 최근 `frames` 개 화면을 8×8 패치(화면당 64 토큰)로 자르고, 화면별로 직전에 실행된 행동 임베딩을 더한 뒤
 양방향 어텐션으로 처리한다. 읽기 토큰 → 정책·가치, 최근 화면 패치 토큰 + 실행된 행동 → 다음 화면 예측.
 
@@ -56,10 +74,19 @@ python scripts/train_rl.py --config configs/rl_cpu.json          # CPU 용 작�
 python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 300
 python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --no_memory_write   # 기억 기록 끔
 python scripts/eval_rl.py --ckpt checkpoints/rl/baseline/ckpt.pt
+# 플레이 영상 (GIF, 낮은 fps 로 천천히)
+python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 4
+python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 2 --skip_sessions 2 --real_only
 ```
 
+**플레이 영상** (`esiak/rl/video.py`): 한 세션(검은 화면 → 연습 → 실전 → 종료)을 GIF 로 저장한다.
+왼쪽은 모델이 본 화면(반투명은 체크무늬 위에 합성), 오른쪽은 모델이 실행된 키로 예측한 다음 화면이고,
+아래에 게임·단계·목표 진행·연습/실전 프레임, 누른 키 → 실제 실행된 키, 보상·누적 보상, 실패 횟수, 규칙, 결과가 표시된다.
+기본 4 fps (`--fps`), 화면 4배 확대 (`--scale`). 기억 모델은 평가와 같이 기억만 갱신하며 플레이한다.
+
 학습 로그에는 최근 `metrics_window` 세션의 클리어율·평균 클리어 시간(게임별 포함)과 연습 단계 길이, 스킵 비율,
-보조 예측 로스(`aux`), 기억 기록 로스(`mem`)가 나온다. 체크포인트(`ckpt.pt`) 의 `history` 에 로그가 함께 저장된다.
+보조 예측 로스(`aux`), 기억 기록 로스(`mem`), 커리큘럼 단계, 시간 비중(`act` 행동 선택, `env` 환경, `mem` 기억 기록,
+`learn` 역전파·옵티마이저)이 나온다. 체크포인트(`ckpt.pt`) 의 `history` 에 로그가 함께 저장된다.
 평가 결과는 JSON (기억 모델 `eval_mem.json` / 기억 기록 끔 `eval_nomem.json`, 비교 모델 `eval.json`) 으로 저장된다.
 
 ## 기억 신경망 (TTT, `esiak/model/memory.py`)
@@ -96,30 +123,32 @@ esiak/
   model/               layers(RMSNorm, SwiGLU), attention(양방향 MHA), moe, memory(기억 신경망), block
   optim/               muon, builder(파라미터 분배, warmup+cosine)
   games/               pong / snake / dodge, 세션·규칙 변형 환경 (SessionEnv, VecEnv)
-  rl/                  게임 모델(기억/비교), A2C 학습·평가, 설정
+  rl/                  게임 모델(기억/비교), A2C 학습·평가·커리큘럼, 플레이 영상, 설정
 scripts/
   train_rl.py          게임 강화학습 (A2C)
   eval_rl.py           게임 모델 평가 (기억만 갱신)
+  play_video.py        한 세션 플레이 영상 (GIF)
 kaggle/
-  run.py               Kaggle 실행기 (train / eval 단계, 체크포인트 자동 이어받기)
+  run.py               Kaggle 실행기 (train / eval / video 단계, 체크포인트 자동 이어받기)
   esiak_kaggle.ipynb   Kaggle 노트북
-configs/               rl_gpu.json (Kaggle T4 기본), rl_cpu.json (CPU 용 작은 설정)
+configs/               rl_cpu.json (CPU 용 작은 설정, Kaggle 기본), rl_gpu.json (GPU 용)
 tests/                 단위 테스트
 ```
 
-## Kaggle 에서 학습
+## Kaggle 에서 학습 (CPU)
 
 1. `kaggle/esiak_kaggle.ipynb` 를 Kaggle 에 업로드(**File → Import Notebook**)하고, Settings 에서
-   **Internet: On**, **Accelerator: GPU T4 x2** 를 고릅니다.
-2. `STAGE = "train"` 으로 두고 **Save Version → Save & Run All (Commit)**. 기억 모델과 비교 모델을 GPU 하나씩
-   동시에 학습하고, 11시간이 되면 체크포인트를 저장하고 끝납니다. 출력: `rl/memory/`, `rl/baseline/`
-   (`ckpt.pt`, `train.log`, `config.json`).
-3. 이어서 학습: **Add Input → Your Work → 이 노트북의 출력(이전 버전)** 을 붙이고 다시 실행합니다.
+   **Internet: On**, **Accelerator: None** 을 고릅니다. (GPU 가 켜져 있으면 `configs/rl_gpu.json` 으로 학습합니다.)
+2. `STAGE = "train"` 으로 두고 **Save Version → Save & Run All (Commit)**. 기억 모델과 비교 모델을 CPU 코어를 반씩
+   나눠 동시에 학습(`configs/rl_cpu.json`)하고, 11시간이 되면 체크포인트를 저장한 뒤 모델마다 플레이 영상을 만들고 끝납니다.
+   출력: `rl/memory/`, `rl/baseline/` (`ckpt.pt`, `train.log`, `config.json`, `play_1.gif`).
+3. 이어서 학습: **Add Input → Your Work → 이 노트북의 출력(이전 버전)** 을 붙이고 다시 실행합니다 (커리큘럼 단계도 이어짐).
 4. `STAGE = "eval"`: 메인 파라미터 고정, 기억만 갱신하며 평가 → `rl/memory/eval_mem.json`,
    `rl/memory/eval_nomem.json` (기억 기록 끔), `rl/baseline/eval.json`.
+5. `STAGE = "video"`: 플레이 영상만 다시 만들기 (`EXTRA = "--videos 3 --fps 2 --real_only"`).
 
-`EXTRA` 예: `--model memory` (한 모델만), `--hours 6`, `--n_envs 64`, `--sessions 500`.
-명령줄: `python kaggle/run.py --stage train|eval [--model memory|baseline|both] [그 밖의 학습/평가 인자]`.
+`EXTRA` 예: `--model memory` (한 모델만), `--hours 6`, `--sessions 500`, `--env_stage current` (eval 을 학습 중 단계로).
+명령줄: `python kaggle/run.py --stage train|eval|video [--model memory|baseline|both] [그 밖의 학습/평가/영상 인자]`.
 
 ## 로컬 동작 확인
 

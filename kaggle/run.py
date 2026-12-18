@@ -1,19 +1,23 @@
 """Kaggle 실행기 (게임 강화학습).  노트북에서는 이 스크립트만 호출한다 (코드는 git pull 로 갱신).
 
-단계 (GPU 세션, T4 x2 권장)
+GPU 가 없으면 CPU 설정(configs/rl_cpu.json)으로 학습한다.
+
+단계
 ----
 train : --model memory | baseline | both (기본 both).
         /kaggle/input 의 같은 모델 체크포인트(rl/<모델>/ckpt.pt) 중 update 가 가장 큰 것에서 이어서 학습하고
         /kaggle/working/rl/<모델>/ckpt.pt 에 저장한다.  시간 제한(기본 11시간)이 되면 저장 후 정상 종료.
-        both 는 GPU 가 2 개면 두 모델을 GPU 하나씩 동시에, 아니면 시간을 반씩 나눠 차례로 학습한다.
+        both 는 두 모델을 동시에 학습한다 (CPU: 코어를 반씩, GPU 2 개: 하나씩).  로그: rl/<모델>/train.log
+        학습이 끝나면 모델마다 플레이 영상(rl/<모델>/play_1.gif)을 만든다 (--no_video 로 끔).
         다음 세션에서는 이전 버전의 출력을 입력(Add Input)으로 붙이고 다시 실행하면 이어서 학습한다.
 eval  : 메인 파라미터 고정, 기억 신경망만 갱신하며 평가 → rl/<모델>/eval*.json
         (기억 모델은 기억 기록을 끈 결과 eval_nomem.json 도 함께).
+video : 플레이 영상 GIF (--videos 3 이면 세션 3 개, --fps 2 면 더 천천히).
 
 예) python kaggle/run.py --stage train
-    python kaggle/run.py --stage train --model memory --n_envs 64
     python kaggle/run.py --stage eval --sessions 300
-그 밖의 인자는 scripts/train_rl.py (train) 또는 scripts/eval_rl.py (eval) 로 전달된다.
+    python kaggle/run.py --stage video --videos 3 --fps 2 --real_only
+그 밖의 인자는 scripts/train_rl.py (train), scripts/eval_rl.py (eval), scripts/play_video.py (video) 로 전달된다.
 """
 from __future__ import annotations
 
@@ -82,19 +86,36 @@ def rl_cmd(name: str, out: str, args, hours: float) -> list[str]:
     return cmd + args.train_args
 
 
+def default_config() -> str:
+    import torch
+
+    return "configs/rl_gpu.json" if torch.cuda.is_available() else "configs/rl_cpu.json"
+
+
 def stage_rl(args) -> None:
     import torch
 
     names = rl_models(args)
     outs = {n: rl_prepare(n, args.fresh) for n in names}
     n_gpu = torch.cuda.device_count()
-    if len(names) == 2 and n_gpu >= 2:
+    cpu = n_gpu == 0
+    cores = os.cpu_count() or 1
+    if len(names) == 2 and (n_gpu >= 2 or cpu):
+        # 두 모델을 동시에: GPU 2 개면 하나씩, CPU 면 코어를 반씩 나눠서.  로그는 파일로.
         procs = []
-        for i, n in enumerate(names):  # GPU 하나씩 동시에 학습, 로그는 파일로
+        for i, n in enumerate(names):
             cmd = rl_cmd(n, outs[n], args, args.hours)
+            env = dict(os.environ, PYTHONUNBUFFERED="1")
+            if cpu:
+                threads = max(1, cores // 2)
+                cmd += ["--device", "cpu", "--threads", str(threads)]
+                env.update(OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads))
+                where = f"CPU {threads} 스레드"
+            else:
+                env["CUDA_VISIBLE_DEVICES"] = str(i)
+                where = f"GPU {i}"
             log = open(os.path.join(outs[n], "train.log"), "a", encoding="utf-8")
-            print(f"$ CUDA_VISIBLE_DEVICES={i}", " ".join(cmd), f"> {log.name}", flush=True)
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(i), PYTHONUNBUFFERED="1")
+            print(f"$ [{where}]", " ".join(cmd), f"> {log.name}", flush=True)
             procs.append((n, subprocess.Popen(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)))
         codes = {n: p.wait() for n, p in procs}
         for n in names:
@@ -106,18 +127,25 @@ def stage_rl(args) -> None:
     else:
         for n in names:
             run(rl_cmd(n, outs[n], args, args.hours / len(names)))
+    if not args.no_video:  # 학습이 끝나면 모델마다 플레이 영상 하나씩
+        args.train_args = []
+        stage_video(args)
+
+
+def latest_ckpt(name: str) -> str | None:
+    local = os.path.join(RL_DIR, name, "ckpt.pt")
+    cands = glob.glob(os.path.join(INPUT, "**", "rl", name, "ckpt.pt"), recursive=True)
+    if os.path.exists(local):
+        cands.append(local)
+    return max(cands, key=rl_update) if cands else None
 
 
 def stage_rl_eval(args) -> None:
     for n in rl_models(args):
-        local = os.path.join(RL_DIR, n, "ckpt.pt")
-        cands = glob.glob(os.path.join(INPUT, "**", "rl", n, "ckpt.pt"), recursive=True)
-        if os.path.exists(local):
-            cands.append(local)
-        if not cands:
+        ckpt = latest_ckpt(n)
+        if ckpt is None:
             print(f"[kaggle] {n}: 체크포인트가 없어 평가를 건너뜀")
             continue
-        ckpt = max(cands, key=rl_update)
         out_dir = os.path.join(RL_DIR, n)
         os.makedirs(out_dir, exist_ok=True)
         base = ["--ckpt", ckpt, "--sessions", str(args.eval_sessions), *args.train_args]
@@ -126,17 +154,35 @@ def stage_rl_eval(args) -> None:
             py("scripts/eval_rl.py", *base, "--no_memory_write", "--out", os.path.join(out_dir, "eval_nomem.json"))
 
 
+def stage_video(args) -> None:
+    for n in rl_models(args):
+        ckpt = latest_ckpt(n)
+        if ckpt is None:
+            print(f"[kaggle] {n}: 체크포인트가 없어 영상을 건너뜀")
+            continue
+        out_dir = os.path.join(RL_DIR, n)
+        os.makedirs(out_dir, exist_ok=True)
+        for k in range(args.videos):
+            py("scripts/play_video.py", "--ckpt", ckpt, "--fps", str(args.fps), "--skip_sessions", str(k),
+               "--out", os.path.join(out_dir, f"play_{k + 1}.gif"), *args.train_args)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["train", "eval"], required=True)
+    ap.add_argument("--stage", choices=["train", "eval", "video"], required=True)
     ap.add_argument("--model", dest="rl_model", choices=["memory", "baseline", "both"], default="both")
-    ap.add_argument("--config", dest="rl_config", default="configs/rl_gpu.json")
+    ap.add_argument("--config", dest="rl_config", default=None,
+                    help="기본: GPU 가 있으면 configs/rl_gpu.json, 없으면 configs/rl_cpu.json")
     ap.add_argument("--hours", type=float, default=11.0, help="학습 시간 제한 (Kaggle 세션은 최대 12시간)")
     ap.add_argument("--fresh", action="store_true", help="체크포인트를 무시하고 처음부터 학습")
     ap.add_argument("--sessions", dest="eval_sessions", type=int, default=300, help="평가 세션 수")
+    ap.add_argument("--videos", type=int, default=1, help="모델마다 만들 플레이 영상 수 (세션 1 개씩)")
+    ap.add_argument("--fps", type=float, default=4.0, help="플레이 영상 재생 속도")
+    ap.add_argument("--no_video", action="store_true", help="학습 후 플레이 영상을 만들지 않음")
     args, rest = ap.parse_known_args()
     args.train_args = rest
-    {"train": stage_rl, "eval": stage_rl_eval}[args.stage](args)
+    args.rl_config = args.rl_config or default_config()
+    {"train": stage_rl, "eval": stage_rl_eval, "video": stage_video}[args.stage](args)
 
 
 if __name__ == "__main__":

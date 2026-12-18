@@ -135,8 +135,21 @@ def test_memory_changes_output_per_env():
 def write_batch(model, B=2, W=2):
     torch.manual_seed(2)
     K = model.vcfg.frames
-    return (torch.rand(B, W, K, 4, 64, 64), torch.zeros(B, W, K, dtype=torch.long),
-            torch.zeros(B, W, dtype=torch.long), torch.rand(B, W, 4, 64, 64), torch.ones(B, W, dtype=torch.bool))
+    frames, acts = torch.rand(B * W, K, 4, 64, 64), torch.zeros(B * W, K, dtype=torch.long)
+    write_x = model.write_input(frames, acts).view(B, W, model.n_patches, -1)
+    return (write_x, torch.zeros(B, W, dtype=torch.long), torch.rand(B, W, 4, 64, 64),
+            torch.ones(B, W, dtype=torch.bool))
+
+
+def test_forward_write_input_matches_write_input():
+    model = tiny_model().eval()
+    frames, acts = inputs()
+    st = model.init_memory_state(2)
+    st.deltas[0]["w1"].normal_(std=0.1)       # 기억과 무관해야 한다 (1번 레이어 어텐션 출력)
+    a, v, ph, wx = model(frames, acts, st, return_write_input=True)
+    a2, v2, ph2 = model(frames, acts, st)
+    torch.testing.assert_close(a, a2)
+    torch.testing.assert_close(wx, model.write_input(frames, acts))
 
 
 def test_write_freezes_main_params():
