@@ -1,7 +1,7 @@
 {
   "model": {
-    "d_model": 128,
-    "n_layers": 4,
+    "d_model": 96,
+    "n_layers": 3,
     "n_heads": 4,
     "norm_eps": 1e-06,
     "dropout": 0.0,
@@ -9,12 +9,12 @@
     "n_zero_experts": 2,
     "top_k": 2,
     "n_shared_experts": 1,
-    "expert_hidden": 128,
+    "expert_hidden": 96,
     "target_zero_ratio": 0.25,
     "bias_update_rate": 0.001,
     "zero_bias_update_rate": 0.001,
     "use_memory": true,
-    "memory_hidden": 128,
+    "memory_hidden": 96,
     "memory_steps_per_write": 1,
     "memory_lr": 0.001,
     "memory_betas": [

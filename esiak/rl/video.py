@@ -1,5 +1,6 @@
 """한 세션의 플레이를 GIF 영상으로 만든다 (모델이 실제로 어떻게 행동하는지 보기 위한 시각화).
 
+검은 화면 → 연습(교과서/시험 플레이) → 실전 → 종료까지 모델의 결정(연습 스킵 포함)을 그대로 녹화한다.
 각 영상 프레임 = [모델이 본 화면 | 모델이 예측한 다음 화면] + 아래 정보 줄
   (게임, 단계, 목표 진행, 누른 키 → 실제 실행된 키, 보상, 누적 보상, 실패 횟수, 규칙).
 반투명(연습) 화면은 체크무늬 위에 겹쳐 그려 투명도가 보이게 한다.
@@ -11,7 +12,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
-from ..games.base import N_ACTIONS
+from ..games.base import DECIDE, N_ACTIONS
 from ..games.session import DEFAULT_PALETTE
 from .a2c import Runner, autocast_ctx, resolve_dtype
 from .config import RLConfig
@@ -114,6 +115,8 @@ def record_session(model: GameModel, cfg: RLConfig, device: str, seed: int = 0, 
                      f"pressed {key:6s} -> executed {exe:6s}  reward {float(reward[0]):+.3f}  "
                      f"total {total_reward:+.2f}  fails {env.fails if env.game else 0}",
                      ("rules: " + rules) if info else "", ""]
+            if phase == "practice" and int(action[0]) == DECIDE:
+                lines[3] = f">> SKIP: model pressed DECIDE after {env.practice_t} practice frames -> real play"
             if recs:
                 r = recs[0]
                 lines.append(("CLEAR" if r["cleared"] else "FAILED (time limit)")

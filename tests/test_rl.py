@@ -245,17 +245,12 @@ def test_play_video(tmp_path):
     assert 0 < len(real) <= 13
 
 
-def test_parse_rl_config_base_and_single_file_is_current(tmp_path):
-    import subprocess
-    import sys
-
+def test_parse_rl_config_base_and_cpu_config_file():
     from esiak.rl.config import cpu_config
     cfg, _ = parse_rl_config(["--n_envs", "3"], base=cpu_config())
-    assert cfg.model.d_model == 128 and cfg.vision.patch == 16 and cfg.train.n_envs == 3
+    assert cfg.model.d_model == 96 and cfg.vision.patch == 16 and cfg.train.n_envs == 3
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    r = subprocess.run([sys.executable, os.path.join(root, "scripts", "build_single.py"), "--check"],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout   # pydroid/main.py 가 패키지 코드와 같아야 한다
+    assert RLConfig.load(os.path.join(root, "configs", "rl_cpu.json")).to_dict() == cpu_config().to_dict()
 
 
 def test_cli_commands(tmp_path, monkeypatch, capsys):
@@ -271,3 +266,12 @@ def test_cli_commands(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "update 3" in out and "알 수 없는 명령어" in out and "오류" not in out
     assert os.path.exists(tmp_path / "memory" / "play_1.gif") and os.path.exists(tmp_path / "memory" / "eval.json")
+
+
+def test_root_main_launcher(tmp_path):
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, os.path.join(root, "main.py"), "where"], capture_output=True, text=True,
+                       cwd=str(tmp_path))
+    assert r.returncode == 0 and os.path.join(root, "esiak_runs") in r.stdout

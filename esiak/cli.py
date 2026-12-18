@@ -1,4 +1,4 @@
-"""대화형 명령줄 (Pydroid 등 휴대폰 파이썬용).  `python -m esiak.cli` 또는 단일 파일 pydroid/main.py.
+"""대화형 명령줄 (Pydroid 등 휴대폰 파이썬용).  저장소 맨 위의 main.py 또는 `python -m esiak.cli`.
 
 명령어를 한 줄씩 입력받아 실행한다.  실행 파일 옆 esiak_runs/<memory|baseline>/ 에 체크포인트·결과를 저장한다.
 """

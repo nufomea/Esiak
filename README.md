@@ -79,7 +79,8 @@ python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 4
 python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 2 --skip_sessions 2 --real_only
 ```
 
-**플레이 영상** (`esiak/rl/video.py`): 한 세션(검은 화면 → 연습 → 실전 → 종료)을 GIF 로 저장한다.
+**플레이 영상** (`esiak/rl/video.py`): 한 세션(검은 화면 → 연습 → 실전 → 종료)을 모델의 결정 그대로(연습 스킵 포함,
+스킵한 프레임에는 `>> SKIP` 표시) GIF 로 저장한다.
 왼쪽은 모델이 본 화면(반투명은 체크무늬 위에 합성), 오른쪽은 모델이 실행된 키로 예측한 다음 화면이고,
 아래에 게임·단계·목표 진행·연습/실전 프레임, 누른 키 → 실제 실행된 키, 보상·누적 보상, 실패 횟수, 규칙, 결과가 표시된다.
 기본 4 fps (`--fps`), 화면 4배 확대 (`--scale`). 기억 모델은 평가와 같이 기억만 갱신하며 플레이한다.
@@ -128,12 +129,11 @@ scripts/
   train_rl.py          게임 강화학습 (A2C)
   eval_rl.py           게임 모델 평가 (기억만 갱신)
   play_video.py        한 세션 플레이 영상 (GIF)
-  build_single.py      단일 실행 파일 pydroid/main.py 생성
-pydroid/main.py        Pydroid(휴대폰)용 단일 실행 파일 (대화형 명령줄, esiak/cli.py)
+main.py                대화형 명령줄 실행기 (Pydroid/PC, esiak/cli.py)
 kaggle/
   run.py               Kaggle 실행기 (train / eval / video 단계, 체크포인트 자동 이어받기)
   esiak_kaggle.ipynb   Kaggle 노트북
-configs/               rl_cpu.json (CPU 용 작은 설정, Kaggle 기본), rl_gpu.json (GPU 용)
+configs/               rl_cpu.json (CPU 용 작은 설정 0.74M: d96·3층·패치 16, Kaggle·Pydroid 기본), rl_gpu.json (GPU 용 7.75M)
 tests/                 단위 테스트
 ```
 
@@ -152,26 +152,25 @@ tests/                 단위 테스트
 `EXTRA` 예: `--model memory` (한 모델만), `--hours 6`, `--sessions 500`, `--env_stage current` (eval 을 학습 중 단계로).
 명령줄: `python kaggle/run.py --stage train|eval|video [--model memory|baseline|both] [그 밖의 학습/평가/영상 인자]`.
 
-## 휴대폰에서 실행 (Pydroid 3, `pydroid/main.py`)
+## 휴대폰에서 실행 (Pydroid 3, `main.py`)
 
-`pydroid/main.py` 는 패키지 전체를 합친 **단일 실행 파일**입니다 (자동 생성, 직접 고치지 말고
-`python scripts/build_single.py` 로 다시 만듭니다. 테스트가 최신인지 확인합니다).
+저장소 맨 위의 `main.py` 가 같은 폴더의 `esiak` 패키지를 불러와 대화형 명령줄(`esiak/cli.py`)을 띄웁니다.
 
 1. Pydroid 3 메뉴 → **Pip** 에서 `torch`, `numpy`, `pillow` 설치.
-2. [`pydroid/main.py`](https://raw.githubusercontent.com/nufomea/Esiak/main/pydroid/main.py) 를 폰에 저장하고 Pydroid 로 열어 실행.
-3. 프롬프트 `esiak>` 에 명령어 입력 (`help` 로 목록):
+2. 저장소를 폰에 받기 (GitHub 의 **Code → Download ZIP** 후 압축 해제, 또는 Pydroid 터미널에서 `git clone`).
+3. 저장소 폴더의 `main.py` 를 Pydroid 로 열어 실행하고, 프롬프트 `esiak>` 에 명령어 입력 (`help` 로 목록):
 
 ```
 train memory 2            기억 모델 2시간 학습 (정지 버튼 → 저장 후 멈춤, 다시 실행하면 이어서)
 train baseline 2          비교 모델 학습
 status                    학습 기록 요약 (업데이트, 커리큘럼 단계, 최근 클리어율)
 eval memory 100           평가 (메인 고정, 기억만 갱신). nomem / greedy / current 추가 가능
-video memory fps=2 real   한 세션 플레이 영상 GIF (real = 실전만)
+video memory fps=2        한 세션 플레이 영상 GIF (연습·스킵 포함, real = 실전만)
 where                     저장 폴더 (Kaggle 의 rl/memory/ckpt.pt 를 esiak_runs/memory/ 에 복사하면 이어서 사용)
 ```
 
 설정은 CPU 설정(`configs/rl_cpu.json`)과 같고, `이름=값` 으로 덮어씁니다 (예: `train memory 1 n_envs=8`,
-`video memory games=snake`). 결과는 `main.py` 옆 `esiak_runs/` 에 저장됩니다.
+`video memory games=snake`). 결과는 `main.py` 옆 `esiak_runs/` 에 저장됩니다. PC 에서도 `python main.py` 로 같습니다.
 
 ## 로컬 동작 확인
 

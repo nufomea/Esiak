@@ -103,10 +103,10 @@ def _parse(field_: dataclasses.Field, current, raw: str):
 
 
 def cpu_config() -> RLConfig:
-    """CPU 용 작은 설정 (configs/rl_cpu.json 과 같음).  Kaggle CPU 학습·Pydroid 기본값."""
+    """CPU 용 작은 설정 (configs/rl_cpu.json 과 같음, 약 0.74M).  Kaggle CPU 학습·Pydroid 기본값."""
     c = RLConfig()
     m = c.model
-    m.d_model, m.n_layers, m.n_heads, m.expert_hidden, m.memory_hidden = 128, 4, 4, 128, 128
+    m.d_model, m.n_layers, m.n_heads, m.expert_hidden, m.memory_hidden = 96, 3, 4, 96, 96
     c.vision.frames, c.vision.patch = 2, 16
     t = c.train
     t.n_envs, t.out_dir, t.log_interval, t.save_interval, t.total_updates = 16, "checkpoints/rl/memory_cpu", 20, 200, 50000
