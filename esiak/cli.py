@@ -15,7 +15,7 @@ import torch
 from .rl.a2c import apply_stage, evaluate, train
 from .rl.config import RLConfig, apply_env_overrides, cpu_config, parse_rl_config
 from .rl.model import GameModel
-from .rl.video import record_session, save_gif
+from .rl.video import make_video, summary_lines
 
 MODELS = ("memory", "baseline")
 FLAGS = {"nomem", "greedy", "real", "current", "final", "fresh"}
@@ -29,8 +29,9 @@ HELP = """명령어 (괄호 [] 는 생략 가능, 모델은 memory 또는 baseli
   eval [모델] [세션수] [nomem] [greedy] [current] [이름=값 ...]
                                      평가: 메인 파라미터 고정, 기억만 갱신. 예) eval memory 100
                                      nomem = 기억 기록 끔, current = 학습 중 커리큘럼 단계로 (기본: 최종 단계)
-  video [모델] [fps=4] [skip=0] [real] [final] [seed=0] [이름=값 ...]
-                                     한 세션 플레이 영상(GIF). 예) video memory fps=2 real
+  video [모델] [sessions=1] [fps=4] [skip=0] [real] [final] [seed=0] [이름=값 ...]
+                                     플레이 영상(GIF). 연속한 세션 여러 개를 한 영상으로 (끝에 요약 화면).
+                                     예) video memory sessions=5 fps=2
                                      real = 실전만, skip = 건너뛸 세션 수, final = 최종 단계 (기본: 학습 중 단계)
   status [모델]                      학습 기록 요약 (업데이트, 커리큘럼 단계, 최근 클리어율)
   where                              저장 폴더 위치 (Kaggle 체크포인트를 쓰려면 ckpt.pt 를 여기에 복사)
@@ -126,25 +127,24 @@ def cmd_eval(tokens):
 def cmd_video(tokens):
     name, pos, kv, flags = parse_tokens(tokens)
     fps = float(kv.pop("fps", 4))
+    sessions = int(kv.pop("sessions", 1))
     skip = int(kv.pop("skip", 0))
     seed = int(kv.pop("seed", 0))
     scale = int(kv.pop("scale", 4))
     path, ck, cfg, model = load_ckpt(name)
     print(f"[env] {apply_stage(cfg, ck, 'final' if 'final' in flags else 'current')}")
     apply_env_overrides(cfg, env_overrides(kv))
-    print(f"[video] {name} 세션 녹화 중 ...")
-    frames, rec = record_session(model, cfg, "cpu", seed=seed, skip_sessions=skip, greedy="greedy" in flags,
-                                 real_only="real" in flags, memory_writes="nomem" not in flags, scale=scale)
     n = 1
     while os.path.exists(os.path.join(model_dir(name), f"play_{n}.gif")):
         n += 1
     out = os.path.join(model_dir(name), f"play_{n}.gif")
-    save_gif(frames, out, fps=fps)
-    if rec:
-        result = f"클리어 {rec['clear_time']} 프레임" if rec["cleared"] else "실패(시간 초과)"
-        print(f"게임 {rec['game']} | {result} | 연습 {rec['practice_frames']} 실전 {rec['real_frames']} "
-              f"| 실패 {rec['fails']} | 규칙 {rec['rules']}")
-    print(f"저장: {out}  ({len(frames)} 프레임, {fps} fps → 약 {len(frames) / fps:.0f}초)")
+    print(f"[video] {name} 세션 {sessions} 개 녹화 중 ... (세션당 수십 초~몇 분)")
+    frames, records = make_video(model, cfg, "cpu", out, sessions=sessions, fps=fps, seed=seed, skip_sessions=skip,
+                                 greedy="greedy" in flags, real_only="real" in flags,
+                                 memory_writes="nomem" not in flags, scale=scale)
+    for line in summary_lines(records):
+        print("  " + line)
+    print(f"저장: {out}  ({frames} 프레임, {fps} fps → 약 {frames / fps:.0f}초)")
 
 
 def fmt(x, spec=".2f"):

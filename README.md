@@ -77,10 +77,13 @@ python scripts/eval_rl.py --ckpt checkpoints/rl/baseline/ckpt.pt
 # 플레이 영상 (GIF, 낮은 fps 로 천천히)
 python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 4
 python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 2 --skip_sessions 2 --real_only
+python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 6   # 연속 6 세션 + 요약 화면
 ```
 
 **플레이 영상** (`esiak/rl/video.py`): 한 세션(검은 화면 → 연습 → 실전 → 종료)을 모델의 결정 그대로(연습 스킵 포함,
-스킵한 프레임에는 `>> SKIP` 표시) GIF 로 저장한다.
+스킵한 프레임에는 `>> SKIP` 표시) GIF 로 저장한다. `--sessions N` 이면 연속한 N 세션(게임·규칙이 매번 바뀜)을 한 영상에
+이어 붙이고, 끝에 세션별 게임·결과·클리어 시간·연습 길이·규칙 요약 화면을 붙인다 (같은 내용을 옆에 JSON 으로도 저장).
+프레임을 만들자마자 파일에 쓰므로 긴 영상도 메모리를 거의 쓰지 않는다.
 왼쪽은 모델이 본 화면(반투명은 체크무늬 위에 합성), 오른쪽은 모델이 실행된 키로 예측한 다음 화면이고,
 아래에 게임·단계·목표 진행·연습/실전 프레임, 누른 키 → 실제 실행된 키, 보상·누적 보상, 실패 횟수, 규칙, 결과가 표시된다.
 기본 4 fps (`--fps`), 화면 4배 확대 (`--scale`). 기억 모델은 평가와 같이 기억만 갱신하며 플레이한다.
@@ -143,11 +146,11 @@ tests/                 단위 테스트
    **Internet: On**, **Accelerator: None** 을 고릅니다. (GPU 가 켜져 있으면 `configs/rl_gpu.json` 으로 학습합니다.)
 2. `STAGE = "train"` 으로 두고 **Save Version → Save & Run All (Commit)**. 기억 모델과 비교 모델을 CPU 코어를 반씩
    나눠 동시에 학습(`configs/rl_cpu.json`)하고, 11시간이 되면 체크포인트를 저장한 뒤 모델마다 플레이 영상을 만들고 끝납니다.
-   출력: `rl/memory/`, `rl/baseline/` (`ckpt.pt`, `train.log`, `config.json`, `play_1.gif`).
+   출력: `rl/memory/`, `rl/baseline/` (`ckpt.pt`, `train.log`, `config.json`, `play.gif` = 연속 3 세션).
 3. 이어서 학습: **Add Input → Your Work → 이 노트북의 출력(이전 버전)** 을 붙이고 다시 실행합니다 (커리큘럼 단계도 이어짐).
 4. `STAGE = "eval"`: 메인 파라미터 고정, 기억만 갱신하며 평가 → `rl/memory/eval_mem.json`,
    `rl/memory/eval_nomem.json` (기억 기록 끔), `rl/baseline/eval.json`.
-5. `STAGE = "video"`: 플레이 영상만 다시 만들기 (`EXTRA = "--videos 3 --fps 2 --real_only"`).
+5. `STAGE = "video"`: 플레이 영상만 다시 만들기 (`EXTRA = "--video_sessions 6 --fps 2"`, 실전만: `--real_only`).
 
 `EXTRA` 예: `--model memory` (한 모델만), `--hours 6`, `--sessions 500`, `--env_stage current` (eval 을 학습 중 단계로).
 명령줄: `python kaggle/run.py --stage train|eval|video [--model memory|baseline|both] [그 밖의 학습/평가/영상 인자]`.
@@ -165,7 +168,7 @@ train memory 2            기억 모델 2시간 학습 (정지 버튼 → 저장
 train baseline 2          비교 모델 학습
 status                    학습 기록 요약 (업데이트, 커리큘럼 단계, 최근 클리어율)
 eval memory 100           평가 (메인 고정, 기억만 갱신). nomem / greedy / current 추가 가능
-video memory fps=2        한 세션 플레이 영상 GIF (연습·스킵 포함, real = 실전만)
+video memory sessions=5   연속 5 세션 플레이 영상 GIF + 요약 화면 (연습·스킵 포함, fps=2 로 천천히, real = 실전만)
 where                     저장 폴더 (Kaggle 의 rl/memory/ckpt.pt 를 esiak_runs/memory/ 에 복사하면 이어서 사용)
 ```
 

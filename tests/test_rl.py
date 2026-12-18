@@ -231,18 +231,25 @@ def test_dtype_selection_cpu():
 def test_play_video(tmp_path):
     from PIL import Image
 
-    from esiak.rl.video import record_session, save_gif
+    from esiak.rl.video import make_video
     cfg = tiny_rl_cfg()
     cfg.env.practice_frames, cfg.env.real_frames = 5, 12
     m = GameModel(cfg.model, cfg.vision)
-    frames, rec = record_session(m, cfg, "cpu", seed=0, scale=2)
-    assert rec is not None and len(frames) >= 12 and len({f.size for f in frames}) == 1
     path = tmp_path / "play.gif"
-    save_gif(frames, str(path), fps=4)  # GIF 는 1/100 초 단위
+    n, recs = make_video(m, cfg, "cpu", str(path), sessions=1, fps=4, seed=0, scale=2)
+    assert len(recs) == 1 and n >= 12
     im = Image.open(path)
-    assert im.n_frames == len(frames) and im.info["duration"] == 250
-    real, _ = record_session(m, cfg, "cpu", seed=0, scale=2, real_only=True, skip_sessions=1)
-    assert 0 < len(real) <= 13
+    assert im.n_frames == n and im.info["duration"] == 250   # GIF 는 1/100 초 단위
+    sizes = set()
+    for i in range(im.n_frames):
+        im.seek(i)
+        sizes.add(im.size)
+    assert len(sizes) == 1
+    # 연속 3 세션 + 요약 화면, 실전만
+    n3, recs3 = make_video(m, cfg, "cpu", str(tmp_path / "p3.gif"), sessions=3, fps=4, seed=1, scale=2,
+                           real_only=True)
+    assert len(recs3) == 3 and Image.open(tmp_path / "p3.gif").n_frames == n3
+    assert n3 <= 3 * 13 + 1
 
 
 def test_parse_rl_config_base_and_cpu_config_file():
@@ -260,7 +267,7 @@ def test_cli_commands(tmp_path, monkeypatch, capsys):
     assert cli.run_line(f"train memory 1 {small}")
     assert cli.run_line("status memory")
     assert cli.run_line("eval memory 2")
-    assert cli.run_line("video memory fps=2 real scale=1")
+    assert cli.run_line("video memory fps=2 real scale=1 sessions=2")
     assert cli.run_line("nonsense")
     assert not cli.run_line("exit")
     out = capsys.readouterr().out

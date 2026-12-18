@@ -8,15 +8,15 @@ train : --model memory | baseline | both (기본 both).
         /kaggle/input 의 같은 모델 체크포인트(rl/<모델>/ckpt.pt) 중 update 가 가장 큰 것에서 이어서 학습하고
         /kaggle/working/rl/<모델>/ckpt.pt 에 저장한다.  시간 제한(기본 11시간)이 되면 저장 후 정상 종료.
         both 는 두 모델을 동시에 학습한다 (CPU: 코어를 반씩, GPU 2 개: 하나씩).  로그: rl/<모델>/train.log
-        학습이 끝나면 모델마다 플레이 영상(rl/<모델>/play_1.gif)을 만든다 (--no_video 로 끔).
+        학습이 끝나면 모델마다 플레이 영상(rl/<모델>/play.gif, 연속 3 세션)을 만든다 (--no_video 로 끔).
         다음 세션에서는 이전 버전의 출력을 입력(Add Input)으로 붙이고 다시 실행하면 이어서 학습한다.
 eval  : 메인 파라미터 고정, 기억 신경망만 갱신하며 평가 → rl/<모델>/eval*.json
         (기억 모델은 기억 기록을 끈 결과 eval_nomem.json 도 함께).
-video : 플레이 영상 GIF (--videos 3 이면 세션 3 개, --fps 2 면 더 천천히).
+video : 플레이 영상 GIF. 연속 세션 여러 개를 한 영상으로 (--video_sessions 6, --fps 2 면 더 천천히).
 
 예) python kaggle/run.py --stage train
     python kaggle/run.py --stage eval --sessions 300
-    python kaggle/run.py --stage video --videos 3 --fps 2 --real_only
+    python kaggle/run.py --stage video --video_sessions 6 --fps 2 --real_only
 그 밖의 인자는 scripts/train_rl.py (train), scripts/eval_rl.py (eval), scripts/play_video.py (video) 로 전달된다.
 """
 from __future__ import annotations
@@ -162,9 +162,8 @@ def stage_video(args) -> None:
             continue
         out_dir = os.path.join(RL_DIR, n)
         os.makedirs(out_dir, exist_ok=True)
-        for k in range(args.videos):
-            py("scripts/play_video.py", "--ckpt", ckpt, "--fps", str(args.fps), "--skip_sessions", str(k),
-               "--out", os.path.join(out_dir, f"play_{k + 1}.gif"), *args.train_args)
+        py("scripts/play_video.py", "--ckpt", ckpt, "--fps", str(args.fps), "--sessions", str(args.video_sessions),
+           "--out", os.path.join(out_dir, "play.gif"), *args.train_args)
 
 
 def main() -> None:
@@ -176,7 +175,7 @@ def main() -> None:
     ap.add_argument("--hours", type=float, default=11.0, help="학습 시간 제한 (Kaggle 세션은 최대 12시간)")
     ap.add_argument("--fresh", action="store_true", help="체크포인트를 무시하고 처음부터 학습")
     ap.add_argument("--sessions", dest="eval_sessions", type=int, default=300, help="평가 세션 수")
-    ap.add_argument("--videos", type=int, default=1, help="모델마다 만들 플레이 영상 수 (세션 1 개씩)")
+    ap.add_argument("--video_sessions", type=int, default=3, help="플레이 영상에 이어 붙일 연속 세션 수")
     ap.add_argument("--fps", type=float, default=4.0, help="플레이 영상 재생 속도")
     ap.add_argument("--no_video", action="store_true", help="학습 후 플레이 영상을 만들지 않음")
     args, rest = ap.parse_known_args()
