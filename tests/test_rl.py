@@ -243,3 +243,31 @@ def test_play_video(tmp_path):
     assert im.n_frames == len(frames) and im.info["duration"] == 250
     real, _ = record_session(m, cfg, "cpu", seed=0, scale=2, real_only=True, skip_sessions=1)
     assert 0 < len(real) <= 13
+
+
+def test_parse_rl_config_base_and_single_file_is_current(tmp_path):
+    import subprocess
+    import sys
+
+    from esiak.rl.config import cpu_config
+    cfg, _ = parse_rl_config(["--n_envs", "3"], base=cpu_config())
+    assert cfg.model.d_model == 128 and cfg.vision.patch == 16 and cfg.train.n_envs == 3
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, os.path.join(root, "scripts", "build_single.py"), "--check"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout   # pydroid/main.py 가 패키지 코드와 같아야 한다
+
+
+def test_cli_commands(tmp_path, monkeypatch, capsys):
+    from esiak import cli
+    monkeypatch.setattr(cli, "runs_dir", lambda: str(tmp_path))
+    small = "n_envs=2 practice_frames=6 real_frames=20 log_interval=2 total_updates=3 d_model=32 n_heads=2"
+    assert cli.run_line(f"train memory 1 {small}")
+    assert cli.run_line("status memory")
+    assert cli.run_line("eval memory 2")
+    assert cli.run_line("video memory fps=2 real scale=1")
+    assert cli.run_line("nonsense")
+    assert not cli.run_line("exit")
+    out = capsys.readouterr().out
+    assert "update 3" in out and "알 수 없는 명령어" in out and "오류" not in out
+    assert os.path.exists(tmp_path / "memory" / "play_1.gif") and os.path.exists(tmp_path / "memory" / "eval.json")

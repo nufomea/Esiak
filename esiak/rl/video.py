@@ -12,6 +12,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from ..games.base import N_ACTIONS
+from ..games.session import DEFAULT_PALETTE
 from .a2c import Runner, autocast_ctx, resolve_dtype
 from .config import RLConfig
 from .model import GameModel
@@ -33,7 +34,6 @@ def describe_rules_en(rules) -> str:
         mapping = [f"{k}->{names[tuple(int(v) for v in m @ np.array(d))]}"
                    for d, k in [((-1, 0), "up"), ((0, -1), "left")]]
         parts.append("keys(" + ",".join(mapping) + ")")
-    from ..games.session import DEFAULT_PALETTE
     if not np.allclose(rules.palette, DEFAULT_PALETTE): parts.append("colors")
     parts += [f"+{f}" for f, on in rules.features.items() if on]
     return " ".join(parts) or "default rules"

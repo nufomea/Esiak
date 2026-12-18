@@ -265,99 +265,106 @@ def train(cfg: RLConfig) -> None:
     t0 = t_start = time.time()
     frames0 = 0
     learn_time = 0.0
-    while update < tc.total_updates:
-        opt.set_lr_scale(lr_scale(update, tc.warmup_updates, tc.total_updates, tc.min_lr_ratio))
-        logps, values, ents, rewards, aux = [], [], [], [], []
-        for _ in range(tc.rollout_len):
-            action, dist, value, patch_h = runner.act(grad=True)
-            reward, executed, obs, records = runner.step_env(action)
-            metrics.add(records)
-            if curriculum.update(records):
-                runner.env.set_stage(*curriculum.current)
-                print(f"[curriculum] update {update}: {curriculum.describe()} 로 올라감", flush=True)
-            with ctx:
-                pred = model.predict_next(patch_h, executed)
-            aux.append(F.mse_loss(pred, obs))
-            logps.append(dist.log_prob(action))
-            ents.append(dist.entropy())
-            values.append(value)
-            rewards.append(reward)
-        t_learn = time.perf_counter()
-        with torch.no_grad():
-            _, _, last_value, _ = runner.act(grad=False)
-        values_t = torch.stack(values)                               # (T, N)
-        rewards_t = torch.stack(rewards)
-        adv = torch.zeros_like(rewards_t)
-        gae = torch.zeros_like(last_value)
-        next_v = last_value
-        for t in reversed(range(tc.rollout_len)):
-            delta = rewards_t[t] + tc.gamma * next_v - values_t[t].detach()
-            gae = delta + tc.gamma * tc.gae_lambda * gae
-            adv[t] = gae
-            next_v = values_t[t].detach()
-        returns = adv + values_t.detach()
-        adv_n = (adv - adv.mean()) / (adv.std() + 1e-8)
-        pg_loss = -(torch.stack(logps) * adv_n).mean()
-        vf_loss = F.mse_loss(values_t, returns)
-        ent = torch.stack(ents).mean()
-        aux_loss = torch.stack(aux).mean()
-        loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
+    try:
+        while update < tc.total_updates:
+            opt.set_lr_scale(lr_scale(update, tc.warmup_updates, tc.total_updates, tc.min_lr_ratio))
+            logps, values, ents, rewards, aux = [], [], [], [], []
+            for _ in range(tc.rollout_len):
+                action, dist, value, patch_h = runner.act(grad=True)
+                reward, executed, obs, records = runner.step_env(action)
+                metrics.add(records)
+                if curriculum.update(records):
+                    runner.env.set_stage(*curriculum.current)
+                    print(f"[curriculum] update {update}: {curriculum.describe()} 로 올라감", flush=True)
+                with ctx:
+                    pred = model.predict_next(patch_h, executed)
+                aux.append(F.mse_loss(pred, obs))
+                logps.append(dist.log_prob(action))
+                ents.append(dist.entropy())
+                values.append(value)
+                rewards.append(reward)
+            t_learn = time.perf_counter()
+            with torch.no_grad():
+                _, _, last_value, _ = runner.act(grad=False)
+            values_t = torch.stack(values)                               # (T, N)
+            rewards_t = torch.stack(rewards)
+            adv = torch.zeros_like(rewards_t)
+            gae = torch.zeros_like(last_value)
+            next_v = last_value
+            for t in reversed(range(tc.rollout_len)):
+                delta = rewards_t[t] + tc.gamma * next_v - values_t[t].detach()
+                gae = delta + tc.gamma * tc.gae_lambda * gae
+                adv[t] = gae
+                next_v = values_t[t].detach()
+            returns = adv + values_t.detach()
+            adv_n = (adv - adv.mean()) / (adv.std() + 1e-8)
+            pg_loss = -(torch.stack(logps) * adv_n).mean()
+            vf_loss = F.mse_loss(values_t, returns)
+            ent = torch.stack(ents).mean()
+            aux_loss = torch.stack(aux).mean()
+            loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
 
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            for o in opt.optimizers.values():
-                scaler.unscale_(o)
-        else:
-            loss.backward()
-        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
-        if scaler is not None:
-            for o in opt.optimizers.values():
-                scaler.step(o)
-            scaler.update()
-        else:
-            opt.step()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                for o in opt.optimizers.values():
+                    scaler.unscale_(o)
+            else:
+                loss.backward()
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
+            if scaler is not None:
+                for o in opt.optimizers.values():
+                    scaler.step(o)
+                scaler.update()
+            else:
+                opt.step()
+            opt.zero_grad(set_to_none=True)
+            moe = model.update_router_biases()
+            update += 1
+            learn_time += time.perf_counter() - t_learn
+
+            if update % tc.log_interval == 0 or update == 1:
+                dt = time.time() - t0
+                fps = (runner.frame_count - frames0) * tc.n_envs / max(dt, 1e-9)
+                tm = {k: v / max(dt, 1e-9) for k, v in runner.timing.items()}
+                tm["learn"] = learn_time / max(dt, 1e-9)
+                t0, frames0, learn_time = time.time(), runner.frame_count, 0.0
+                runner.timing.clear()
+                s = metrics.summary()
+                wl = runner.write_losses[-20:]
+                row = {"update": update, "frames": runner.frame_count * tc.n_envs, "sessions": metrics.total,
+                       "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
+                       "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
+                       "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
+                       "fps": fps, "time_share": tm, **s}
+                history.append(row)
+                msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
+                       f"v {vf_loss.item():.4f} ent {ent.item():.2f} aux {aux_loss.item():.4f}"
+                       + (f" mem {row['mem_write_mse']:.4f}" if wl else "")
+                       + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
+                       + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
+                msg += f"\n           {curriculum.describe()} | 세션 {metrics.total}"
+                if s:
+                    msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어시간 {fmt(s['clear_time'], '.0f')} "
+                            f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f | "
+                            + " ".join(f"{g} {fmt(s.get(g + '/clear_rate'), '.2f')}/{fmt(s.get(g + '/clear_time'), '.0f')}"
+                                       for g in cfg.env.games))
+                print(msg, flush=True)
+                if not math.isfinite(loss.item()):
+                    raise RuntimeError("loss 발산 (NaN/Inf)")
+
+            timed_out = tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600
+            if update % tc.save_interval == 0 or update == tc.total_updates or timed_out:
+                save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
+                                {"history": history, "curriculum_stage": curriculum.stage})
+            if timed_out:
+                print(f"[time] 시간 제한 도달: update {update} 저장 후 종료")
+                return
+    except KeyboardInterrupt:  # 중지(Ctrl+C, Pydroid 정지 버튼): 저장하고 끝낸다
         opt.zero_grad(set_to_none=True)
-        moe = model.update_router_biases()
-        update += 1
-        learn_time += time.perf_counter() - t_learn
-
-        if update % tc.log_interval == 0 or update == 1:
-            dt = time.time() - t0
-            fps = (runner.frame_count - frames0) * tc.n_envs / max(dt, 1e-9)
-            tm = {k: v / max(dt, 1e-9) for k, v in runner.timing.items()}
-            tm["learn"] = learn_time / max(dt, 1e-9)
-            t0, frames0, learn_time = time.time(), runner.frame_count, 0.0
-            runner.timing.clear()
-            s = metrics.summary()
-            wl = runner.write_losses[-20:]
-            row = {"update": update, "frames": runner.frame_count * tc.n_envs, "sessions": metrics.total,
-                   "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
-                   "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
-                   "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
-                   "fps": fps, "time_share": tm, **s}
-            history.append(row)
-            msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
-                   f"v {vf_loss.item():.4f} ent {ent.item():.2f} aux {aux_loss.item():.4f}"
-                   + (f" mem {row['mem_write_mse']:.4f}" if wl else "")
-                   + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
-                   + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
-            msg += f"\n           {curriculum.describe()} | 세션 {metrics.total}"
-            if s:
-                msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어시간 {fmt(s['clear_time'], '.0f')} "
-                        f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f | "
-                        + " ".join(f"{g} {fmt(s.get(g + '/clear_rate'), '.2f')}/{fmt(s.get(g + '/clear_time'), '.0f')}"
-                                   for g in cfg.env.games))
-            print(msg, flush=True)
-            if not math.isfinite(loss.item()):
-                raise RuntimeError("loss 발산 (NaN/Inf)")
-
-        timed_out = tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600
-        if update % tc.save_interval == 0 or update == tc.total_updates or timed_out:
-            save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
-                            {"history": history, "curriculum_stage": curriculum.stage})
-        if timed_out:
-            print(f"[time] 시간 제한 도달: update {update} 저장 후 종료")
-            return
+        save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
+                        {"history": history, "curriculum_stage": curriculum.stage})
+        print(f"\n[stop] 중지됨: update {update} 저장 후 종료")
+        return
     print("training done.")
 
 

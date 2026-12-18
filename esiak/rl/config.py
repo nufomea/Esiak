@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import json
 from dataclasses import dataclass, field
@@ -101,20 +102,31 @@ def _parse(field_: dataclasses.Field, current, raw: str):
     return raw
 
 
-def parse_rl_config(argv=None, description: str = "") -> tuple[RLConfig, argparse.Namespace]:
+def cpu_config() -> RLConfig:
+    """CPU 용 작은 설정 (configs/rl_cpu.json 과 같음).  Kaggle CPU 학습·Pydroid 기본값."""
+    c = RLConfig()
+    m = c.model
+    m.d_model, m.n_layers, m.n_heads, m.expert_hidden, m.memory_hidden = 128, 4, 4, 128, 128
+    c.vision.frames, c.vision.patch = 2, 16
+    t = c.train
+    t.n_envs, t.out_dir, t.log_interval, t.save_interval, t.total_updates = 16, "checkpoints/rl/memory_cpu", 20, 200, 50000
+    return c
+
+
+def parse_rl_config(argv=None, description: str = "", base: RLConfig | None = None) -> tuple[RLConfig, argparse.Namespace]:
     """--config JSON 을 읽고 `--필드이름 값` 으로 덮어쓴다 (필드 이름은 섹션 간에 겹치지 않는다)."""
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--config", default=None)
-    base = RLConfig()
+    proto = RLConfig()
     owners = {}
     for s in RLConfig.SECTIONS:
-        for f in dataclasses.fields(getattr(base, s)):
+        for f in dataclasses.fields(getattr(proto, s)):
             if f.name in owners:
                 raise ValueError(f"설정 이름 중복: {f.name}")
             owners[f.name] = (s, f)
             ap.add_argument(f"--{f.name}", default=None, type=str)
     args, rest = ap.parse_known_args(argv)
-    cfg = RLConfig.load(args.config) if args.config else RLConfig()
+    cfg = RLConfig.load(args.config) if args.config else (copy.deepcopy(base) if base else RLConfig())
     for name, (s, f) in owners.items():
         raw = getattr(args, name)
         if raw is not None:
