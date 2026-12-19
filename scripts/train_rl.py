@@ -1,4 +1,4 @@
-"""게임 강화학습 (A2C).
+"""게임 강화학습 (PPO).
 
 예)
   python scripts/train_rl.py --config configs/rl_gpu.json                               # 기억 신경망 모델
@@ -14,12 +14,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from esiak.rl.a2c import train  # noqa: E402
+from esiak.rl.ppo import train  # noqa: E402
 from esiak.rl.config import parse_rl_config  # noqa: E402
 
 
 def main(argv=None) -> None:
-    cfg, args = parse_rl_config(argv, description="Esiak 게임 강화학습 (A2C)")
+    cfg, args = parse_rl_config(argv, description="Esiak 게임 강화학습 (PPO)")
     if args.rest:
         raise SystemExit(f"알 수 없는 인자: {args.rest}")
     train(cfg)

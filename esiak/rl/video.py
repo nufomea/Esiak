@@ -14,7 +14,7 @@ from PIL import GifImagePlugin, Image, ImageDraw, ImageFont
 
 from ..games.base import CHANGE, DECIDE, N_ACTIONS
 from ..games.session import DEFAULT_PALETTE
-from .a2c import Runner, autocast_ctx, resolve_dtype
+from .ppo import Runner, autocast_ctx, resolve_dtype
 from .config import RLConfig
 from .model import GameModel
 

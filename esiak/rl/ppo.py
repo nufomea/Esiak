@@ -1,15 +1,17 @@
-"""A2C 학습 루프 (+ 다음 프레임 예측 보조 로스, 기억 신경망 온라인 기록, 커리큘럼).
+"""PPO 학습 루프 (+ 다음 프레임 예측 보조 로스, 기억 신경망 온라인 기록, 커리큘럼).
 
 한 업데이트
 -----------
-for t in rollout_len:
-    정책 순전파(그래프 유지) → 행동 샘플 → 환경 진행
-    실행된 행동으로 다음 프레임 예측 → 보조 로스
+롤아웃 (그래프 없음): for t in rollout_len
+    정책 순전파 → 행동 샘플 → 환경 진행 (관측·행동·로그확률·가치·보상 저장)
     memory_write_every 프레임마다: 모은 전이로 기억 기록 (메인 파라미터 고정, 기억 전용 Adam)
     세션이 바뀐 환경은 기억을 기본값으로 초기화
-GAE 로 이점 계산 → 정책·가치·엔트로피·보조 로스로 메인 파라미터 갱신 (Muon + AdamW)
+    기억이 바뀔 때마다 그 상태를 스냅숏으로 저장 → 학습 때 각 프레임이 실제로 쓴 기억을 그대로 복원
+보상 스케일 정규화 (할인 리턴의 이동 표준편차로 나눔) → GAE (세션이 이어지는 연속 과제로 취급)
+ppo_epochs 번 × ppo_minibatches 개 미니배치: 클리핑 정책 로스 + 가치 + 엔트로피 + 다음 프레임 예측 로스
+    → 메인 파라미터 갱신 (Muon + AdamW)
 
-같은 루프를 '평가'(메인 파라미터 고정, 기억만 갱신)와 플레이 영상에도 쓴다: Runner.
+같은 Runner 를 '평가'(메인 파라미터 고정, 기억만 갱신)와 플레이 영상에도 쓴다.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import os
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -103,8 +106,8 @@ class Curriculum:
         stages = [(g, 0.0) for g in range(env.goal_level + 1)]
         if env.rule_prob > 0:
             stages += [(env.goal_level, env.rule_prob / 2), (env.goal_level, env.rule_prob)]
-        # 앞 curriculum_early_stages 단계는 초반: 목표 근접 보상 + 연습 프레임을 시간에서 제외
-        stages = [(g, p, i < tc.curriculum_early_stages) for i, (g, p) in enumerate(stages)]
+        # 클리어 조건이 최종이 되기 전 단계는 초반: 목표 근접 보상 + 연습 프레임을 시간에서 제외
+        stages = [(g, p, tc.curriculum_early and g < env.goal_level) for g, p in stages]
         self.stages = stages if tc.curriculum else [(env.goal_level, env.rule_prob, False)]
         self.stage = min(stage, len(self.stages) - 1)
         self.window, self.threshold = tc.curriculum_window, tc.curriculum_threshold
@@ -162,6 +165,8 @@ class Runner:
         self._write_x = None
         self.frame_count = 0
         self.write_losses: list[float] = []
+        self.mem_version = 0                  # 기억 기록마다 1 증가 (PPO 스냅숏용)
+        self.reset_since = torch.zeros(n_envs, dtype=torch.bool, device=device)  # 마지막 스냅숏 이후 초기화된 행
         self.timing: dict[str, float] = defaultdict(float)
 
     def act(self, grad: bool, greedy: bool = False):
@@ -193,6 +198,7 @@ class Runner:
         self.frame_count += 1
         if self.use_memory and bool(new_session.any()):
             self.memory.reset_rows(new_t)                      # 새 세션 → 기억은 기본값
+            self.reset_since |= new_t
             self._valid_from[new_t] = len(self._buf)           # 이전 세션의 전이는 기록하지 않음
         if self.memory_writes and len(self._buf) >= self.cfg.train.memory_write_every:
             self.flush_memory()
@@ -211,9 +217,36 @@ class Runner:
             with self.ctx:
                 loss = self.model.memory_write(self.memory, write_x, executed, nxt, valid)
             self.write_losses.append(float(loss[valid.any(1)].mean()))
+            self.mem_version += 1
         self._buf.clear()
         self._valid_from.zero_()
         self.timing["mem"] += time.perf_counter() - t
+
+
+    def snapshot(self) -> list[dict[str, torch.Tensor]]:
+        """현재 기억 Δ 의 복사본 (PPO 학습 때 롤아웃 당시의 기억을 복원하는 데 쓴다)."""
+        self.reset_since.zero_()
+        return [{k: v.detach().clone() for k, v in layer.items()} for layer in self.memory.deltas]
+
+
+class RunningMeanStd:
+    """보상 스케일 정규화용 이동 평균/분산 (할인 리턴 기준)."""
+
+    def __init__(self):
+        self.mean, self.var, self.count = 0.0, 1.0, 1e-4
+
+    def update(self, x: np.ndarray) -> None:
+        bm, bv, bc = float(x.mean()), float(x.var()), x.size
+        delta, tot = bm - self.mean, self.count + bc
+        self.mean += delta * bc / tot
+        self.var = (self.var * self.count + bv * bc + delta ** 2 * self.count * bc / tot) / tot
+        self.count = tot
+
+    def state_dict(self) -> dict:
+        return {"mean": self.mean, "var": self.var, "count": self.count}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.mean, self.var, self.count = d["mean"], d["var"], d["count"]
 
 
 def save_checkpoint(path: str, model, opt, scaler, update: int, cfg: RLConfig, extra: dict) -> None:
@@ -247,6 +280,7 @@ def train(cfg: RLConfig) -> None:
     ckpt_path = os.path.join(tc.out_dir, "ckpt.pt")
     update, stage = 0, 0
     history: list[dict] = []
+    rms_state = None
     if tc.resume and os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
@@ -256,6 +290,7 @@ def train(cfg: RLConfig) -> None:
         update = ck["update"]
         history = ck.get("history", [])
         stage = ck.get("curriculum_stage", 0)
+        rms_state = ck.get("ret_rms")
         print(f"[resume] {ckpt_path} update={update}")
     cfg.save(os.path.join(tc.out_dir, "config.json"))
 
@@ -265,67 +300,118 @@ def train(cfg: RLConfig) -> None:
     metrics = SessionMetrics(tc.metrics_window)
     kind = "기억 신경망" if cfg.model.use_memory else "비교(기억 없음)"
     print(f"[model] {kind} | params {model.num_params() / 1e6:.2f}M | device={device} dtype={dtype} "
-          f"threads={torch.get_num_threads()} | envs {tc.n_envs} x rollout {tc.rollout_len}")
+          f"threads={torch.get_num_threads()} | PPO envs {tc.n_envs} x rollout {tc.rollout_len}, "
+          f"epochs {tc.ppo_epochs} x minibatches {tc.ppo_minibatches}")
     print(f"[curriculum] {curriculum.describe()}")
 
     model.train()
+    N, T, K = tc.n_envs, tc.rollout_len, cfg.vision.frames
+    use_mem = cfg.model.use_memory
+    ret_rms = RunningMeanStd()
+    if rms_state:
+        ret_rms.load_state_dict(rms_state)
+    disc_ret = np.zeros(N)
     t0 = t_start = time.time()
     frames0 = 0
     learn_time = 0.0
     try:
         while update < tc.total_updates:
             opt.set_lr_scale(lr_scale(update, tc.warmup_updates, tc.total_updates, tc.min_lr_ratio))
-            logps, values, ents, rewards, aux = [], [], [], [], []
-            for _ in range(tc.rollout_len):
-                action, dist, value, patch_h = runner.act(grad=True)
+            # ------------------------------------------------------------ 롤아웃 (그래프 없음)
+            seq = [runner.frames[:, k] for k in range(K)]                    # 관측 열: 스텝 t 의 입력 = seq[t:t+K]
+            hist, acts, logp_old, values, rewards, executed_l = [], [], [], [], [], []
+            snaps, snap_idx, mem_mask, version = [], [], [], None
+            for _ in range(T):
+                if use_mem:
+                    if runner.mem_version != version:
+                        snaps.append(runner.snapshot())
+                        version = runner.mem_version
+                    snap_idx.append(len(snaps) - 1)
+                    mem_mask.append(~runner.reset_since)                   # 스냅숏 뒤 초기화된 행은 Δ=0
+                hist.append(runner.actions.clone())
+                action, dist, value, _ = runner.act(grad=False)
                 reward, executed, obs, records = runner.step_env(action)
                 metrics.add(records)
                 if curriculum.update(records):
                     runner.env.set_stage(*curriculum.current)
                     print(f"[curriculum] update {update}: {curriculum.describe()} 로 올라감", flush=True)
-                with ctx:
-                    pred = model.predict_next(patch_h, executed)
-                aux.append(F.mse_loss(pred, obs))
-                logps.append(dist.log_prob(action))
-                ents.append(dist.entropy())
-                values.append(value)
-                rewards.append(reward)
+                r = reward.cpu().numpy().astype(np.float64)
+                disc_ret = disc_ret * tc.gamma + r
+                ret_rms.update(disc_ret)
+                seq.append(obs)
+                acts.append(action)
+                logp_old.append(dist.log_prob(action))
+                values.append(value.float())
+                rewards.append(reward.float() / math.sqrt(ret_rms.var + 1e-8))
+                executed_l.append(executed)
             t_learn = time.perf_counter()
             with torch.no_grad():
                 _, _, last_value, _ = runner.act(grad=False)
-            values_t = torch.stack(values)                               # (T, N)
-            rewards_t = torch.stack(rewards)
+            values_t, rewards_t = torch.stack(values), torch.stack(rewards)  # (T, N)
             adv = torch.zeros_like(rewards_t)
-            gae = torch.zeros_like(last_value)
-            next_v = last_value
-            for t in reversed(range(tc.rollout_len)):
-                delta = rewards_t[t] + tc.gamma * next_v - values_t[t].detach()
+            gae, next_v = torch.zeros_like(last_value), last_value.float()
+            for t in reversed(range(T)):
+                delta = rewards_t[t] + tc.gamma * next_v - values_t[t]
                 gae = delta + tc.gamma * tc.gae_lambda * gae
                 adv[t] = gae
-                next_v = values_t[t].detach()
-            returns = adv + values_t.detach()
-            adv_n = (adv - adv.mean()) / (adv.std() + 1e-8)
-            pg_loss = -(torch.stack(logps) * adv_n).mean()
-            vf_loss = F.mse_loss(values_t, returns)
-            ent = torch.stack(ents).mean()
-            aux_loss = torch.stack(aux).mean()
-            loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
+                next_v = values_t[t]
+            returns = adv + values_t
+            if tc.norm_adv:
+                adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+            seq_t = torch.stack(seq)                                         # (T+K, N, 4, 64, 64)
+            hist_t, acts_t = torch.stack(hist), torch.stack(acts)            # (T, N, K), (T, N)
+            logp_t, exe_t = torch.stack(logp_old), torch.stack(executed_l)
+            if use_mem:
+                snap_t = [{k: torch.stack([sn[i][k] for sn in snaps]) for k in snaps[0][i]} for i in range(len(snaps[0]))]
+                sidx_t = torch.tensor(snap_idx, device=device)
+                mask_t = torch.stack(mem_mask).float()                       # (T, N)
 
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                for o in opt.optimizers.values():
-                    scaler.unscale_(o)
-            else:
-                loss.backward()
-            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
-            if scaler is not None:
-                for o in opt.optimizers.values():
-                    scaler.step(o)
-                scaler.update()
-            else:
-                opt.step()
-            opt.zero_grad(set_to_none=True)
-            moe = model.update_router_biases()
+            # ------------------------------------------------------------ PPO 갱신
+            total = T * N
+            mb = max(1, total // tc.ppo_minibatches)
+            kl_sum, clip_sum, n_mb = 0.0, 0.0, 0
+            for _ in range(tc.ppo_epochs):
+                perm = torch.randperm(total, device=device)
+                for s0 in range(0, total, mb):
+                    idx = perm[s0:s0 + mb]
+                    ti, ni = idx // N, idx % N
+                    frames = seq_t[ti[:, None] + torch.arange(K, device=device), ni[:, None]]   # (B, K, 4, 64, 64)
+                    memory = None
+                    if use_mem:
+                        si, m = sidx_t[ti], mask_t[ti, ni][:, None, None]
+                        memory = SimpleNamespace(deltas=[{k: v[si, ni] * m for k, v in layer.items()}
+                                                         for layer in snap_t])
+                    with ctx:
+                        logits, value, patch_h = model(frames, hist_t[ti, ni], memory)
+                        pred = model.predict_next(patch_h, exe_t[ti, ni])
+                    dist = torch.distributions.Categorical(logits=logits)
+                    logp = dist.log_prob(acts_t[ti, ni])
+                    ratio = torch.exp(logp - logp_t[ti, ni])
+                    a = adv[ti, ni]
+                    pg_loss = -torch.min(ratio * a, ratio.clamp(1 - tc.clip_eps, 1 + tc.clip_eps) * a).mean()
+                    vf_loss = F.mse_loss(value, returns[ti, ni])
+                    ent = dist.entropy().mean()
+                    aux_loss = F.mse_loss(pred, seq_t[ti + K, ni])
+                    loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
+                    if scaler is not None:
+                        scaler.scale(loss).backward()
+                        for o in opt.optimizers.values():
+                            scaler.unscale_(o)
+                    else:
+                        loss.backward()
+                    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
+                    if scaler is not None:
+                        for o in opt.optimizers.values():
+                            scaler.step(o)
+                        scaler.update()
+                    else:
+                        opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    moe = model.update_router_biases()
+                    with torch.no_grad():
+                        kl_sum += float((logp_t[ti, ni] - logp).mean())
+                        clip_sum += float(((ratio - 1).abs() > tc.clip_eps).float().mean())
+                    n_mb += 1
             update += 1
             learn_time += time.perf_counter() - t_learn
 
@@ -342,11 +428,13 @@ def train(cfg: RLConfig) -> None:
                        "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
                        "early": curriculum.current[2],
                        "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
+                       "approx_kl": kl_sum / n_mb, "clip_frac": clip_sum / n_mb,
                        "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
                        "fps": fps, "time_share": tm, **s}
                 history.append(row)
                 msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
-                       f"v {vf_loss.item():.4f} ent {ent.item():.2f} aux {aux_loss.item():.4f}"
+                       f"v {vf_loss.item():.4f} ent {ent.item():.2f} kl {kl_sum / n_mb:.4f} clip {clip_sum / n_mb:.2f} "
+                       f"aux {aux_loss.item():.4f}"
                        + (f" mem {row['mem_write_mse']:.4f}" if wl else "")
                        + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
                        + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
@@ -364,14 +452,14 @@ def train(cfg: RLConfig) -> None:
             timed_out = tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600
             if update % tc.save_interval == 0 or update == tc.total_updates or timed_out:
                 save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
-                                {"history": history, "curriculum_stage": curriculum.stage})
+                                {"history": history, "curriculum_stage": curriculum.stage, "ret_rms": ret_rms.state_dict()})
             if timed_out:
                 print(f"[time] 시간 제한 도달: update {update} 저장 후 종료")
                 return
     except KeyboardInterrupt:  # 중지(Ctrl+C, Pydroid 정지 버튼): 저장하고 끝낸다
         opt.zero_grad(set_to_none=True)
         save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
-                        {"history": history, "curriculum_stage": curriculum.stage})
+                        {"history": history, "curriculum_stage": curriculum.stage, "ret_rms": ret_rms.state_dict()})
         print(f"\n[stop] 중지됨: update {update} 저장 후 종료")
         return
     print("training done.")

@@ -20,7 +20,7 @@ DIRS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 class Snake(Game):
     name = "snake"
     FEATURES = ("apples", "hud_bottom")
-    GOALS = (1, 3, 5)
+    GOALS = (1, 2, 3, 4, 5)
 
     def setup(self) -> None:
         self.n_apples = int(self.rng.choice([1, 2, 4, 5])) if self.features["apples"] else BASE_APPLES

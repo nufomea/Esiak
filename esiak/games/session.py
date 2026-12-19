@@ -59,8 +59,8 @@ class EnvConfig:
     rule_features: bool = True     # 게임별 변형 (각 게임 파일 참고: 퐁 상하 패들·왼쪽·공 여러 개·가속, 스네이크 사과 개수,
                                    #   탄막 튕김·대각선·순간이동·점수 반전, 공통 개수 표시 아래쪽)
     rule_prob: float = 0.5
-    # 클리어 조건 단계 (0: 퐁 1점·사과 1·코인 1, 1: 2·3·3, 2: 3·5·5 = 원래 조건). 학습 중엔 커리큘럼이 바꾼다.
-    goal_level: int = 2
+    # 클리어 조건 단계 0~4 (퐁 1·2·3·3·3점, 사과·코인 1·2·3·4·5개, 4 = 원래 조건). 학습 중엔 커리큘럼이 바꾼다.
+    goal_level: int = 4
     # 초반 학습용 (커리큘럼 앞 단계에서 켠다): 목표 근접 보상 + 연습 프레임을 시간에서 제외
     early: bool = False
     # 보상 (패널티 없음: step/fail 은 0 이 기본)
@@ -148,7 +148,7 @@ class SessionEnv:
         self.start_mode = self.mode
         self.practice_t = self.real_t = self.fails = self.changes = 0
         self.demo_t = 0
-        self.best = None  # 근접 보상: (목표 식별자, 최단 거리)
+        self.best: dict = {}  # 근접 보상: 목표 식별자 → 이 세션에서의 최단 거리 (죽어도 유지)
         self.skipped = False
         self.phase = "practice" if self.cfg.practice_frames > 0 else "real"
 
@@ -158,7 +158,6 @@ class SessionEnv:
     def _begin_real(self) -> None:
         self.phase = "real"
         self.game.reset()
-        self.best = None
 
     def _record(self, cleared: bool) -> dict:
         total = self.practice_t + self.real_t
@@ -258,8 +257,6 @@ class SessionEnv:
             event = self.game.step(self.canonical_move(key), key == DECIDE)
             if cfg.early and cfg.approach_reward and event is None:
                 reward += self._approach()
-            else:
-                self.best = None
             if event == CLEAR:
                 reward += self.clear_bonus()
                 record = self._record(True)
@@ -278,20 +275,17 @@ class SessionEnv:
 
 
     def _approach(self) -> float:
-        """목표까지의 최단 거리가 갱신될 때만 양의 보상 (멀어져도 벌점 없음, 왕복으로 보상을 벌 수 없음)."""
+        """목표까지의 최단 거리가 이 세션 최고 기록을 갱신할 때만 양의 보상.
+        멀어져도 벌점이 없고, 왕복하거나 죽었다 살아나도 같은 목표로는 다시 보상을 받을 수 없다."""
         tgt = self.game.shaping_target()
         if tgt is None:
-            self.best = None
             return 0.0
         key, d = tgt
-        if self.best is None or self.best[0] != key:
-            self.best = (key, d)
+        best = self.best.get(key)
+        self.best[key] = d if best is None else min(best, d)
+        if best is None or d >= best:
             return 0.0
-        gain = self.best[1] - d
-        if gain > 0:
-            self.best = (key, d)
-            return self.cfg.approach_reward * gain
-        return 0.0
+        return self.cfg.approach_reward * (best - d)
 
 
 class VecEnv:

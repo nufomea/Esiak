@@ -7,7 +7,7 @@ import torch
 from esiak.games import GAMES, EnvConfig, SessionEnv, VecEnv
 from esiak.games.base import CHANGE, CLEAR, DECIDE, FAIL, KEY_VEC, NOOP, POINT, TEXT
 from esiak.model.memory import MemoryAdam, MemoryState
-from esiak.rl.a2c import Curriculum, Runner, evaluate, resolve_dtype, train
+from esiak.rl.ppo import Curriculum, Runner, evaluate, resolve_dtype, train
 from esiak.rl.config import RLConfig, parse_rl_config
 from esiak.rl.model import GameModel
 
@@ -146,7 +146,7 @@ def test_runner_resets_memory_on_new_session():
     assert seen_new and r.write_losses
 
 
-def test_a2c_train_resume_and_eval(tmp_path, capsys):
+def test_ppo_train_resume_and_eval(tmp_path, capsys):
     for use_memory in (True, False):
         out = tmp_path / ("mem" if use_memory else "base")
         cfg = tiny_rl_cfg(out, use_memory)
@@ -166,13 +166,27 @@ def test_a2c_train_resume_and_eval(tmp_path, capsys):
         json.dumps(res)
 
 
+def test_ppo_replays_rollout_memory_exactly(tmp_path):
+    """학습 때 복원한 기억(스냅숏 + 초기화 행)으로 다시 계산한 로그확률이 롤아웃 때와 같아야 한다.
+    에폭 1, 미니배치 1 이면 갱신 전에 한 번만 계산하므로 KL 과 클리핑 비율이 0."""
+    cfg = tiny_rl_cfg(tmp_path)
+    t = cfg.train
+    t.rollout_len, t.memory_write_every, t.ppo_epochs, t.ppo_minibatches = 12, 3, 1, 1
+    cfg.model.memory_lr = 0.3                                     # 기억이 크게 바뀌도록
+    t.total_updates, t.log_interval = 2, 1
+    cfg.env.real_frames, cfg.env.practice_frames = 4, 2            # 롤아웃 도중 세션이 바뀌어 기억이 초기화됨
+    train(cfg)
+    hist = torch.load(os.path.join(tmp_path, "ckpt.pt"), weights_only=False)["history"]
+    assert all(abs(r["approx_kl"]) < 1e-5 and r["clip_frac"] == 0.0 for r in hist)
+
+
 # ---------------------------------------------------------------- 보상 / 커리큘럼 / 영상
 def test_goal_levels_and_point_events():
     rng = np.random.default_rng(0)
     for name, cls in GAMES.items():
         assert cls(rng, goal_level=0).goal == 1 and cls(rng).goal == cls.GOALS[-1]
     # 스네이크: 사과 바로 앞에 두고 먹으면 POINT, 목표 길이(5 + 3)에 도달하면 CLEAR
-    g = GAMES["snake"](rng, goal_level=1)          # 사과 3 개
+    g = GAMES["snake"](rng, goal_level=2)          # 사과 3 개
     assert len(g.body) == 5 and len(g.apples) == 3 and g.hud_text() == "8"
     events = []
     for _ in range(3):
@@ -198,7 +212,7 @@ def test_speed_bonus_and_point_reward():
     assert rec["cleared"] and rec["clear_time"] == total and new
     assert abs(reward - (cfg.step_penalty + 1.0 * (1 + 1.0 * (1 - total / 110)))) < 1e-6
     # 중간 목표
-    cfg.goal_level = 2
+    cfg.goal_level = 4
     env = SessionEnv(cfg, seed=1)
     env.step(NOOP), env.step(NOOP), env.step(DECIDE)
     hy, hx = env.game.body[0]
@@ -271,7 +285,7 @@ def test_dodge_inverted_scoring():
     g.reset()
     g.bullets = [{"y": g.py, "x": g.px, "vy": 0, "vx": 0, "kind": "straight", "c": 0, "id": 99}]
     g.coin = (g.y0 + 1, 1)
-    assert g.step(None, False) == POINT and g.score == 1 and g.hud_text() == "1/3"
+    assert g.step(None, False) == POINT and g.score == 1 and g.hud_text() == "1/2"
     g2 = GAMES["dodge"](rng)
     g2.bullets = [{"y": g2.py, "x": g2.px, "vy": 0, "vx": 0, "kind": "straight", "c": 0, "id": 1}]
     assert g2.step(None, False) == FAIL              # 기본: 탄에 맞으면 실패
@@ -291,6 +305,11 @@ def test_approach_reward_only_when_early():
         g.dir = (1, 0)                                # 멀어져도 벌점 없음
         assert env.step(NOOP)[1] == 0.0
         assert all(r >= 0 for r in rewards)
+    # 죽었다 살아나도 같은 목표로는 이미 기록한 최단 거리보다 가까워질 때만 보상
+    g.reset()
+    hy, hx = g.body[0]
+    g.apples = [(hy, hx + 5)]
+    assert [env.step(NOOP)[1] for _ in range(3)] == [0.0, 0.0, 0.0]
 
 
 def test_early_excludes_practice_from_clear_time():
@@ -314,17 +333,18 @@ def test_curriculum_stages_and_vecenv_stage():
     cfg = tiny_rl_cfg()
     cfg.train.curriculum_window = 4
     cur = Curriculum(cfg)
-    assert cur.stages == [(0, 0.0, True), (1, 0.0, True), (2, 0.0, False), (2, 0.25, False), (2, 0.5, False)]
+    assert cur.stages == [(0, 0.0, True), (1, 0.0, True), (2, 0.0, True), (3, 0.0, True),
+                          (4, 0.0, False), (4, 0.25, False), (4, 0.5, False)]
     rec = lambda c, g=0, p=0.0, e=True: {"cleared": c, "goal_level": g, "rule_prob": p, "early": e}
     assert not cur.update([rec(True)] * 3 + [rec(True, 1)])     # 다른 단계 세션은 세지 않음
     assert cur.update([rec(True)]) and cur.current == (1, 0.0, True)
     assert not cur.update([rec(False, 1)] * 4)
     venv = VecEnv(2, cfg.env, seed=0)
     venv.set_stage(0, 0.0, True)
-    assert cfg.env.goal_level == 2 and venv.envs[0].cfg.goal_level == 0   # 원래 설정은 그대로
+    assert cfg.env.goal_level == 4 and venv.envs[0].cfg.goal_level == 0   # 원래 설정은 그대로
     assert venv.envs[0].cfg.early and not cfg.env.early
     cfg.train.curriculum = False
-    assert Curriculum(cfg).stages == [(2, 0.5, False)]
+    assert Curriculum(cfg).stages == [(4, 0.5, False)]
 
 
 def test_dtype_selection_cpu():

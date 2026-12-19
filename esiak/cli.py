@@ -12,7 +12,7 @@ import sys
 
 import torch
 
-from .rl.a2c import apply_stage, evaluate, train
+from .rl.ppo import apply_stage, evaluate, train
 from .rl.config import RLConfig, apply_env_overrides, cpu_config, parse_rl_config
 from .rl.model import GameModel
 from .rl.video import make_video, summary_lines

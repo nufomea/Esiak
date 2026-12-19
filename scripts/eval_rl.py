@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch  # noqa: E402
 
-from esiak.rl.a2c import apply_stage, evaluate, resolve_device  # noqa: E402
+from esiak.rl.ppo import apply_stage, evaluate, resolve_device  # noqa: E402
 from esiak.rl.config import RLConfig, apply_env_overrides  # noqa: E402
 from esiak.rl.model import GameModel  # noqa: E402
 

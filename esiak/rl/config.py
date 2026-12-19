@@ -16,13 +16,18 @@ from .model import VisionConfig
 class RLTrainConfig:
     out_dir: str = "checkpoints/rl/memory"
     n_envs: int = 32
-    rollout_len: int = 8            # A2C n-step 길이 (이 구간의 계산 그래프로 바로 학습)
+    rollout_len: int = 64           # PPO 롤아웃 길이 (환경마다). 한 업데이트 = n_envs × rollout_len 프레임
     memory_write_every: int = 8     # 기억 기록 주기 (프레임). 이만큼 모인 전이를 한 번에 기록
-    total_updates: int = 200_000
-    warmup_updates: int = 500
+    total_updates: int = 20_000
+    warmup_updates: int = 20
     min_lr_ratio: float = 0.1
-    gamma: float = 0.99
+    gamma: float = 0.995
     gae_lambda: float = 0.95
+    # PPO
+    ppo_epochs: int = 3             # 한 롤아웃을 몇 번 재사용할지
+    ppo_minibatches: int = 8        # 에폭마다 롤아웃을 몇 개 미니배치로 나눌지
+    clip_eps: float = 0.2
+    norm_adv: bool = True           # 이점 정규화 (롤아웃 전체 n_envs × rollout_len 개 기준)
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     aux_coef: float = 1.0           # 다음 프레임 예측 보조 로스
@@ -41,15 +46,15 @@ class RLTrainConfig:
     threads: int = 0                # CPU 연산 스레드 수 (0: PyTorch 기본값)
     # 커리큘럼: 클리어 조건 단계(goal_level)를 0 → env.goal_level 까지 올린 뒤 규칙 변형 확률을
     # env.rule_prob 의 절반 → env.rule_prob 로 올린다.  각 단계에서 curriculum_window 세션의 클리어율이
-    # curriculum_threshold 이상이면 다음 단계로.  앞 curriculum_early_stages 단계(초반)에서는
-    # 목표 근접 보상을 주고 연습 프레임을 클리어 시간에서 뺀다 (env.early).
+    # curriculum_threshold 이상이면 다음 단계로.  클리어 조건이 최종이 되기 전 단계(초반)에서는
+    # 목표 근접 보상을 주고 연습 프레임을 클리어 시간에서 뺀다 (env.early, curriculum_early=false 면 끔).
     curriculum: bool = True
     curriculum_threshold: float = 0.7
     curriculum_window: int = 200
-    curriculum_early_stages: int = 2
+    curriculum_early: bool = True
     seed: int = 0
-    log_interval: int = 50
-    save_interval: int = 1000
+    log_interval: int = 5           # 업데이트(= n_envs × rollout_len 프레임) 단위
+    save_interval: int = 25
     metrics_window: int = 300       # 최근 몇 세션으로 클리어율/시간을 집계할지
     time_limit_hours: float = 0.0
     resume: bool = True
@@ -111,7 +116,8 @@ def cpu_config() -> RLConfig:
     m.d_model, m.n_layers, m.n_heads, m.expert_hidden, m.memory_hidden = 96, 3, 4, 96, 96
     c.vision.frames, c.vision.patch = 2, 16
     t = c.train
-    t.n_envs, t.out_dir, t.log_interval, t.save_interval, t.total_updates = 16, "checkpoints/rl/memory_cpu", 20, 200, 50000
+    t.n_envs, t.out_dir, t.total_updates = 16, "checkpoints/rl/memory_cpu", 5000
+    t.ppo_minibatches = 4
     return c
 
 

@@ -27,7 +27,7 @@ P = 2  # 플레이어 크기
 class Dodge(Game):
     name = "dodge"
     FEATURES = ("bounce", "diagonal", "teleport", "inverted", "hud_bottom")
-    GOALS = (1, 3, 5)
+    GOALS = (1, 2, 3, 4, 5)
 
     def reset(self) -> None:
         self.py, self.px = (self.y0 + self.y1) // 2 - 1, G // 2 - 1
@@ -164,7 +164,7 @@ class Dodge(Game):
 
     def shaping_target(self):
         if not self.features["inverted"]:
-            return ("coin", self.coin), self._dist(self.py, self.px, *self.coin)
+            return ("coin", self.score), self._dist(self.py, self.px, *self.coin)
         if not self.bullets:
             return None
         b = min(self.bullets, key=lambda b: self._dist(self.py, self.px, b["y"], b["x"]))
