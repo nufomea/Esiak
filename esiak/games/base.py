@@ -27,8 +27,8 @@ KEY_NAMES = ["없음", "상", "하", "좌", "우", "결정", "변경"]
 KEY_VEC = {UP: (-1, 0), DOWN: (1, 0), LEFT: (0, -1), RIGHT: (0, 1)}
 VEC_KEY = {v: k for k, v in KEY_VEC.items()}
 
-# 게임 이벤트: 클리어 / 실패 / 중간 목표 달성(득점·사과·코인)
-CLEAR, FAIL, POINT = "clear", "fail", "point"
+# 게임 이벤트: 클리어 / 실패 / 중간 목표 달성(득점·사과·코인) / 퐁 받아치기
+CLEAR, FAIL, POINT, HIT = "clear", "fail", "point", "hit"
 
 # 3x5 픽셀 글꼴 (숫자, ':', '/')
 _FONT_SRC = {
@@ -79,7 +79,7 @@ class Game:
         raise NotImplementedError
 
     def step(self, move: tuple[int, int] | None, decide: bool) -> str | None:
-        """한 프레임 진행. 반환: CLEAR / FAIL / POINT(중간 목표) / None."""
+        """한 프레임 진행. 반환: CLEAR / FAIL / POINT(중간 목표) / HIT(퐁 받아치기) / None."""
         raise NotImplementedError
 
     @property

@@ -1,7 +1,8 @@
 """퐁: 플레이어 패들 vs 스크립트 상대 패들.  goal 점(기본 3)을 내면 클리어.
 
 * 기본: 좌우 패들, 상/하 키로 조작, 오른쪽이 자신.  공 하나.  위쪽에 "내 점수/목표" 표시 (상대 점수는 없음).
-* 공을 상대 뒤로 보내면 내 득점(POINT).  공을 놓치면(점수를 먹히면) 실패 → 흰 화면 후 처음부터.
+* 공을 상대 뒤로 보내면 내 득점(POINT).  공을 내 패들로 받아치면 HIT.
+  공을 놓치면(점수를 먹히면) 실패 → 흰 화면 후 처음부터.
 * 패들 가장자리로 받으면 공이 비스듬히 튄다.  상대는 3 프레임에 1 칸만 움직인다.
 * 변형 (세션마다 무작위):
     vertical   — 위아래 패들, 좌/우 키로 조작 (게임판을 전치)
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import CLEAR, FAIL, GOAL, HAZARD, PLAYER, POINT, WALL, G, Game, blank
+from .base import CLEAR, FAIL, GOAL, HAZARD, HIT, PLAYER, POINT, WALL, G, Game, blank
 
 PADDLE_H = 6
 OPP_PERIOD = 3
@@ -86,6 +87,7 @@ class Pong(Game):
             self.opp = self._clamp(self.opp + int(np.sign(b["m"] - center)))
 
         event = None
+        self._hit_now = False
         for i, b in enumerate(self.balls):
             for _ in range(2 if b["boost"] > 0 else 1):
                 res = self._advance(b, boost_on)
@@ -100,7 +102,7 @@ class Pong(Game):
                 event = POINT
             elif res == "opp":
                 return FAIL
-        return event
+        return event or (HIT if self._hit_now else None)
 
     def _advance(self, b: dict, boost_on: bool) -> str | None:
         nm = b["m"] + b["vm"]
@@ -112,6 +114,7 @@ class Pong(Game):
             b["vt"] = -1
             b["vm"] = self._deflect(nm - self.me)
             b["hit_t"] = self.t
+            self._hit_now = True
             if boost_on and self.last_decide >= self.t - 1:
                 b["boost"] = BOOST_FRAMES
             nt = b["t"] + b["vt"]

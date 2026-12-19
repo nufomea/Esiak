@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from esiak.games import GAMES, EnvConfig, SessionEnv, VecEnv
-from esiak.games.base import CHANGE, CLEAR, DECIDE, FAIL, KEY_VEC, NOOP, POINT, TEXT
+from esiak.games.base import CHANGE, CLEAR, DECIDE, FAIL, HIT, KEY_VEC, NOOP, POINT, TEXT
 from esiak.model.memory import MemoryAdam, MemoryState
 from esiak.rl.ppo import Curriculum, Runner, evaluate, resolve_dtype, train
 from esiak.rl.config import RLConfig, parse_rl_config
@@ -262,6 +262,18 @@ def test_pong_miss_is_fail():
     pix = g.pixels()
     assert (pix[56:64] == TEXT).any() and not (pix[:8] == TEXT).any()
     assert g.demo_action() in (None, (0, 1), (0, -1))
+
+
+def test_pong_hit_reward():
+    cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("pong",), hit_reward=0.5, approach_reward=0.0)
+    env = SessionEnv(cfg, seed=0)
+    env.step(NOOP)
+    g = env.game
+    b = g.balls[0]
+    b.update(m=g.me + 2, t=g.me_t - 1, vm=0, vt=1)
+    _, reward, _, _, _ = env.step(NOOP)
+    assert b["vt"] == -1 and reward == 0.5
+    assert g.step(None, False) is None              # 다음 프레임은 받아치기 아님
 
 
 def test_pong_boost():

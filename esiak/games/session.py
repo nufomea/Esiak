@@ -8,7 +8,7 @@
         테스트 플레이(test): 모델이 직접 조작한다.
         변경 키 = 교과서 ↔ 테스트 전환 (몇 번이든).  결정 키 = 실전으로 스킵.  실패하면 흰 화면 후 재시작.
   → 실전(알파 1.0, 최대 real_frames = 600)
-        득점·사과·코인 → point_reward.  초반(early)에는 목표에 가까워질 때 근접 보상.
+        득점·사과·코인 → point_reward, 퐁 받아치기 → hit_reward.  초반(early)에는 목표에 가까워질 때 근접 보상.
         클리어 → 보상 + 다음 세션(검은 화면).  실패 → 흰 화면 후 재시작 (시간은 계속 흐름).
         제한 시간 초과 → 실패로 기록하고 다음 세션.  패널티는 없다.
   클리어 시간 = 연습 프레임 + 실전 프레임.  클리어 보상은 빠를수록 크다:
@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .base import CHANGE, CLEAR, DECIDE, FAIL, KEY_VEC, N_ROLES, NOOP, POINT, SCREEN, VEC_KEY
+from .base import CHANGE, CLEAR, DECIDE, FAIL, HIT, KEY_VEC, N_ROLES, NOOP, POINT, SCREEN, VEC_KEY
 from .dodge import Dodge
 from .pong import Pong
 from .snake import Snake
@@ -65,11 +65,12 @@ class EnvConfig:
     early: bool = False
     # 보상 (패널티 없음: step/fail 은 0 이 기본)
     step_penalty: float = 0.0
-    point_reward: float = 0.2      # 득점·사과·코인 (실전에서만)
+    point_reward: float = 0.5      # 득점·사과·코인 (실전에서만)
+    hit_reward: float = 0.5        # 퐁: 공을 내 패들로 받아침 (실전에서만)
     clear_reward: float = 1.0
     speed_bonus: float = 1.0       # 즉시 클리어하면 clear_reward × (1 + speed_bonus)
     fail_penalty: float = 0.0
-    approach_reward: float = 0.02  # early 일 때: 목표까지 최단 거리를 1 칸 갱신할 때마다
+    approach_reward: float = 0.1   # early 일 때: 목표까지 최단 거리를 1 칸 갱신할 때마다
 
 
 @dataclass
@@ -262,6 +263,8 @@ class SessionEnv:
                 record = self._record(True)
             elif event == POINT:
                 reward += cfg.point_reward
+            elif event == HIT:
+                reward += cfg.hit_reward
             elif event == FAIL:
                 reward += cfg.fail_penalty
                 self.fails += 1
