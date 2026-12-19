@@ -29,7 +29,7 @@ HELP = """명령어 (괄호 [] 는 생략 가능, 모델은 memory 또는 baseli
   eval [모델] [세션수] [nomem] [greedy] [current] [이름=값 ...]
                                      평가: 메인 파라미터 고정, 기억만 갱신. 예) eval memory 100
                                      nomem = 기억 기록 끔, current = 학습 중 커리큘럼 단계로 (기본: 최종 단계)
-  video [모델] [sessions=1] [fps=4] [skip=0] [real] [final] [seed=0] [이름=값 ...]
+  video [모델] [sessions=1] [fps=8] [skip=0] [real] [final] [seed=0] [이름=값 ...]
                                      플레이 영상(GIF). 연속한 세션 여러 개를 한 영상으로 (끝에 요약 화면).
                                      예) video memory sessions=5 fps=2
                                      real = 실전만, skip = 건너뛸 세션 수, final = 최종 단계 (기본: 학습 중 단계)
@@ -126,7 +126,7 @@ def cmd_eval(tokens):
 
 def cmd_video(tokens):
     name, pos, kv, flags = parse_tokens(tokens)
-    fps = float(kv.pop("fps", 4))
+    fps = float(kv.pop("fps", 8))
     sessions = int(kv.pop("sessions", 1))
     skip = int(kv.pop("skip", 0))
     seed = int(kv.pop("seed", 0))

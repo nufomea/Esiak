@@ -176,7 +176,7 @@ def main() -> None:
     ap.add_argument("--fresh", action="store_true", help="체크포인트를 무시하고 처음부터 학습")
     ap.add_argument("--sessions", dest="eval_sessions", type=int, default=300, help="평가 세션 수")
     ap.add_argument("--video_sessions", type=int, default=3, help="플레이 영상에 이어 붙일 연속 세션 수")
-    ap.add_argument("--fps", type=float, default=4.0, help="플레이 영상 재생 속도")
+    ap.add_argument("--fps", type=float, default=8.0, help="플레이 영상 재생 속도")
     ap.add_argument("--no_video", action="store_true", help="학습 후 플레이 영상을 만들지 않음")
     args, rest = ap.parse_known_args()
     args.train_args = rest

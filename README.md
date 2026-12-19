@@ -75,7 +75,7 @@ python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 300
 python scripts/eval_rl.py --ckpt checkpoints/rl/memory/ckpt.pt --no_memory_write   # 기억 기록 끔
 python scripts/eval_rl.py --ckpt checkpoints/rl/baseline/ckpt.pt
 # 플레이 영상 (GIF, 낮은 fps 로 천천히)
-python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 4
+python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 8
 python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --fps 2 --skip_sessions 2 --real_only
 python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 6   # 연속 6 세션 + 요약 화면
 ```
@@ -86,7 +86,7 @@ python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt --sessions 6  
 프레임을 만들자마자 파일에 쓰므로 긴 영상도 메모리를 거의 쓰지 않는다.
 왼쪽은 모델이 본 화면(반투명은 체크무늬 위에 합성), 오른쪽은 모델이 실행된 키로 예측한 다음 화면이고,
 아래에 게임·단계·목표 진행·연습/실전 프레임, 누른 키 → 실제 실행된 키, 보상·누적 보상, 실패 횟수, 규칙, 결과가 표시된다.
-기본 4 fps (`--fps`), 화면 4배 확대 (`--scale`). 기억 모델은 평가와 같이 기억만 갱신하며 플레이한다.
+기본 8 fps (`--fps`), 화면 4배 확대 (`--scale`). 기억 모델은 평가와 같이 기억만 갱신하며 플레이한다.
 
 학습 로그에는 최근 `metrics_window` 세션의 클리어율·평균 클리어 시간(게임별 포함)과 연습 단계 길이, 스킵 비율,
 보조 예측 로스(`aux`), 기억 기록 로스(`mem`), 커리큘럼 단계, 시간 비중(`act` 행동 선택, `env` 환경, `mem` 기억 기록,

@@ -90,7 +90,7 @@ def _fixed_palette() -> Image.Image:
 class GifWriter:
     """프레임을 받는 즉시 파일에 쓰는 GIF 기록기 (긴 영상도 메모리를 거의 쓰지 않는다)."""
 
-    def __init__(self, path: str, fps: float = 4.0):
+    def __init__(self, path: str, fps: float = 8.0):
         self.f = open(path, "wb")
         self.duration = max(20, int(round(1000 / fps)))
         self.palette = _fixed_palette()
@@ -200,7 +200,7 @@ def summary_frame(records: list[dict], size: tuple[int, int]) -> Image.Image:
     return img
 
 
-def make_video(model: GameModel, cfg: RLConfig, device: str, path: str, sessions: int = 1, fps: float = 4.0,
+def make_video(model: GameModel, cfg: RLConfig, device: str, path: str, sessions: int = 1, fps: float = 8.0,
                hold_end: float = 2.0, **kw) -> tuple[int, list[dict]]:
     """연속한 sessions 개 세션을 한 GIF 로 저장하고 (프레임 수, 세션 기록들) 을 돌려준다.
     sessions > 1 이면 끝에 세션별 결과 요약 화면을 붙인다."""

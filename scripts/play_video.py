@@ -1,7 +1,7 @@
 """학습된 모델이 한 세션을 플레이하는 모습을 GIF 로 저장한다 (낮은 fps 로 천천히 보기).
 
 예)
-  python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt                     # 4 fps, 첫 세션
+  python scripts/play_video.py --ckpt checkpoints/rl/memory/ckpt.pt                     # 8 fps, 첫 세션
   python scripts/play_video.py --ckpt ... --fps 2 --skip_sessions 3 --real_only         # 4번째 세션의 실전만
   python scripts/play_video.py --ckpt ... --sessions 6                                  # 연속 6 세션 + 요약 화면
   python scripts/play_video.py --ckpt ... --games snake --goal_level 0 --rule_prob 0    # 환경 설정 덮어쓰기
@@ -28,7 +28,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Esiak 플레이 영상 (GIF)")
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--out", default=None, help="GIF 경로 (기본: ckpt 옆 play_s<seed>.gif)")
-    ap.add_argument("--fps", type=float, default=4.0, help="재생 속도 (게임 프레임/초). 낮을수록 천천히")
+    ap.add_argument("--fps", type=float, default=8.0, help="재생 속도 (게임 프레임/초). 낮을수록 천천히")
     ap.add_argument("--scale", type=int, default=4, help="화면 확대 배율 (64 → 64*scale 픽셀)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--sessions", type=int, default=1, help="연속으로 녹화할 세션 수 (2 이상이면 끝에 요약 화면)")
