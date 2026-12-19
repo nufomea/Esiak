@@ -10,7 +10,7 @@
   → 실전(알파 1.0, 최대 real_frames = 600)
         득점·사과·코인 → point_reward, 퐁 받아치기 → hit_reward.  초반(early)에는 목표에 가까워질 때 근접 보상.
         클리어 → 보상 + 다음 세션(검은 화면).  실패 → 흰 화면 후 재시작 (시간은 계속 흐름).
-        제한 시간 초과 → 실패로 기록하고 다음 세션.  패널티는 없다.
+        제한 시간 초과 → 실패로 기록하고 다음 세션.  실전 프레임마다 step_penalty (실패 패널티는 없음).
   클리어 시간 = 연습 프레임 + 실전 프레임.  클리어 보상은 빠를수록 크다:
         clear_reward × (1 + speed_bonus × (1 − 시간 / 최대 시간))
         단 초반(early)에는 연습 프레임을 시간·최대 시간에서 뺀다 (스킵만 배우고 연습을 못 배우는 것 방지).
@@ -63,10 +63,10 @@ class EnvConfig:
     goal_level: int = 4
     # 초반 학습용 (커리큘럼 앞 단계에서 켠다): 목표 근접 보상 + 연습 프레임을 시간에서 제외
     early: bool = False
-    # 보상 (패널티 없음: step/fail 은 0 이 기본)
-    step_penalty: float = 0.0
+    # 보상 (실전에서만)
+    step_penalty: float = -0.001   # 실전 프레임마다 (600 프레임 전부면 -0.6): 빨리 끝내도록 압박
     point_reward: float = 0.5      # 득점·사과·코인 (실전에서만)
-    hit_reward: float = 0.5        # 퐁: 공을 내 패들로 받아침 (실전에서만)
+    hit_reward: float = 0.2        # 퐁: 공을 내 패들로 받아침 (다른 중간 목표보다 작게)
     clear_reward: float = 1.0
     speed_bonus: float = 1.0       # 즉시 클리어하면 clear_reward × (1 + speed_bonus)
     fail_penalty: float = 0.0
@@ -215,7 +215,7 @@ class SessionEnv:
     def step(self, key: int):
         """반환: (관측, 보상, 실제로 실행된 키, 새 세션 시작 여부, 세션 기록 또는 None)"""
         cfg = self.cfg
-        reward, executed, new_session, record = cfg.step_penalty, int(key), False, None
+        reward, executed, new_session, record = 0.0, int(key), False, None
         if self.phase == "black":
             self.left -= 1
             if self.left <= 0:
@@ -224,6 +224,7 @@ class SessionEnv:
             self.left -= 1
             if self.after_white == "real":
                 self.real_t += 1
+                reward += cfg.step_penalty  # 실전 중 실패 후 흰 화면도 실전 시간
             if self.left <= 0:
                 self.phase = self.after_white
                 self.game.reset()
@@ -255,6 +256,7 @@ class SessionEnv:
                     self._begin_real()
         else:  # real
             self.real_t += 1
+            reward += cfg.step_penalty
             event = self.game.step(self.canonical_move(key), key == DECIDE)
             if cfg.early and cfg.approach_reward and event is None:
                 reward += self._approach()

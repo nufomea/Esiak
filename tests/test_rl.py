@@ -264,8 +264,19 @@ def test_pong_miss_is_fail():
     assert g.demo_action() in (None, (0, 1), (0, -1))
 
 
+def test_step_penalty_real_only():
+    cfg = EnvConfig(black_frames=1, practice_frames=3, rule_prob=0.0, games=("snake",), step_penalty=-0.001,
+                    approach_reward=0.0, demo_prob=1.0)
+    env = SessionEnv(cfg, seed=0)
+    assert env.step(NOOP)[1] == 0.0                  # 검은 화면
+    assert env.step(NOOP)[1] == 0.0                  # 연습
+    env.step(DECIDE)
+    assert env.phase == "real" and env.step(NOOP)[1] == -0.001
+
+
 def test_pong_hit_reward():
-    cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("pong",), hit_reward=0.5, approach_reward=0.0)
+    cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("pong",), hit_reward=0.5, approach_reward=0.0,
+                    step_penalty=0.0)
     env = SessionEnv(cfg, seed=0)
     env.step(NOOP)
     g = env.game
@@ -306,7 +317,7 @@ def test_dodge_inverted_scoring():
 def test_approach_reward_only_when_early():
     for early in (False, True):
         cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("snake",), early=early,
-                        approach_reward=0.05)
+                        approach_reward=0.05, step_penalty=0.0)
         env = SessionEnv(cfg, seed=0)
         env.step(NOOP)
         g = env.game
@@ -327,7 +338,7 @@ def test_approach_reward_only_when_early():
 def test_early_excludes_practice_from_clear_time():
     for early in (False, True):
         cfg = EnvConfig(black_frames=1, practice_frames=50, real_frames=100, rule_prob=0.0, games=("snake",),
-                        goal_level=0, early=early, approach_reward=0.0)
+                        goal_level=0, early=early, approach_reward=0.0, step_penalty=0.0)
         env = SessionEnv(cfg, seed=0)
         env.step(NOOP)
         for _ in range(10):
