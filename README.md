@@ -168,15 +168,16 @@ tests/                 단위 테스트
 
 1. `kaggle/esiak_kaggle.ipynb` 를 Kaggle 에 업로드(**File → Import Notebook**)하고, Settings 에서
    **Internet: On**, **Accelerator: None** 을 고릅니다. (GPU 가 켜져 있으면 `configs/rl_gpu.json` 으로 학습합니다.)
-2. `STAGE = "train"` 으로 두고 **Save Version → Save & Run All (Commit)**. 기억 모델과 비교 모델을 CPU 코어를 반씩
-   나눠 동시에 학습(`configs/rl_cpu.json`)하고, 11시간이 되면 체크포인트를 저장한 뒤 모델마다 플레이 영상을 만들고 끝납니다.
-   출력: `rl/memory/`, `rl/baseline/` (`ckpt.pt`, `train.log`, `config.json`, `play.gif` = 연속 3 세션).
+2. `STAGE = "train"` 으로 두고 **Save Version → Save & Run All (Commit)**. **기억 모델만** CPU 코어를 모두 써서
+   학습(`configs/rl_cpu.json`)하고, 11시간이 되면 체크포인트를 저장한 뒤 플레이 영상을 만들고 끝납니다.
+   출력: `rl/memory/` (`ckpt.pt`, `train.log`, `config.json`, `play.gif` = 연속 3 세션).
+   비교 모델은 나중에 `EXTRA = "--model baseline"` 으로 따로 학습합니다 (`--model both` 면 코어를 반씩 나눠 동시에).
 3. 이어서 학습: **Add Input → Your Work → 이 노트북의 출력(이전 버전)** 을 붙이고 다시 실행합니다 (커리큘럼 단계도 이어짐).
 4. `STAGE = "eval"`: 메인 파라미터 고정, 기억만 갱신하며 평가 → `rl/memory/eval_mem.json`,
-   `rl/memory/eval_nomem.json` (기억 기록 끔), `rl/baseline/eval.json`.
+   `rl/memory/eval_nomem.json` (기억 기록 끔). 비교 모델을 학습했다면 `--model both` 로 `rl/baseline/eval.json` 도.
 5. `STAGE = "video"`: 플레이 영상만 다시 만들기 (`EXTRA = "--video_sessions 6 --fps 2"`, 실전만: `--real_only`).
 
-`EXTRA` 예: `--model memory` (한 모델만), `--hours 6`, `--sessions 500`, `--env_stage current` (eval 을 학습 중 단계로).
+`EXTRA` 예: `--model baseline` (비교 모델, 기본은 memory), `--hours 6`, `--sessions 500`, `--env_stage current` (eval 을 학습 중 단계로).
 명령줄: `python kaggle/run.py --stage train|eval|video [--model memory|baseline|both] [그 밖의 학습/평가/영상 인자]`.
 
 ## 휴대폰에서 실행 (Pydroid 3, `main.py`)
