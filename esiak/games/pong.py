@@ -1,7 +1,7 @@
-"""퐁: 플레이어 패들 vs 스크립트 상대 패들, goal 점 내기 (먼저 goal 점을 낸 쪽이 이긴다).
+"""퐁: 플레이어 패들 vs 스크립트 상대 패들.  goal 점(기본 3)을 내면 클리어.
 
-* 기본: 좌우 패들, 상/하 키로 조작, 오른쪽이 자신.  공 하나.  위쪽에 "왼쪽 점수:오른쪽 점수/목표" 표시.
-* 공을 상대 뒤로 보내면 내 득점(POINT), 놓치면 상대 득점.  내가 goal 점이면 CLEAR, 상대가 goal 점이면 FAIL.
+* 기본: 좌우 패들, 상/하 키로 조작, 오른쪽이 자신.  공 하나.  위쪽에 "내 점수/목표" 표시 (상대 점수는 없음).
+* 공을 상대 뒤로 보내면 내 득점(POINT).  공을 놓치면(점수를 먹히면) 실패 → 흰 화면 후 처음부터.
 * 패들 가장자리로 받으면 공이 비스듬히 튄다.  상대는 3 프레임에 1 칸만 움직인다.
 * 변형 (세션마다 무작위):
     vertical   — 위아래 패들, 좌/우 키로 조작 (게임판을 전치)
@@ -36,7 +36,7 @@ class Pong(Game):
         self.n_balls = int(self.rng.integers(2, 4)) if f["multi_ball"] else 1
 
     def reset(self) -> None:
-        self.score = self.opp_score = 0
+        self.score = 0
         self.me = self.opp = self.M // 2 - PADDLE_H // 2  # 패들 위쪽 끝의 m
         self.t = 0
         self.last_decide = -10
@@ -99,10 +99,7 @@ class Pong(Game):
                 self.balls[i] = self._serve(toward_me=True)
                 event = POINT
             elif res == "opp":
-                self.opp_score += 1
-                if self.opp_score >= self.goal:
-                    return FAIL
-                self.balls[i] = self._serve(toward_me=True)
+                return FAIL
         return event
 
     def _advance(self, b: dict, boost_on: bool) -> str | None:
@@ -150,8 +147,7 @@ class Pong(Game):
         return g
 
     def hud_text(self) -> str:
-        left, right = (self.score, self.opp_score) if self.features["mine_left"] else (self.opp_score, self.score)
-        return f"{left}:{right}/{self.goal}"
+        return f"{self.score}/{self.goal}"
 
     # ---------------------------------------------------------------- 교과서 플레이 / 근접 보상
     def _incoming(self) -> dict | None:

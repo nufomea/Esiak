@@ -230,9 +230,10 @@ def test_change_key_toggles_practice_mode():
     assert rec["mode_changes"] == 2 and rec["practice_mode"] == "demo" and rec["demo_frames"] == 3
 
 
-def test_pong_opponent_scores_and_fails():
+def test_pong_miss_is_fail():
     rng = np.random.default_rng(0)
-    g = GAMES["pong"](rng, goal_level=1)            # 2 점 내기
+    g = GAMES["pong"](rng, goal_level=1)            # 2 점
+    assert g.hud_text() == "0/2"
     events = []
     for _ in range(400):
         g.me = 1 if g.balls[0]["m"] > g.M // 2 else g.M - 1 - 6   # 일부러 공에서 멀리
@@ -240,11 +241,10 @@ def test_pong_opponent_scores_and_fails():
         if e:
             events.append(e)
             break
-    assert events == [FAIL] and g.opp_score == 2 and g.score == 0
-    assert g.hud_text() == "2:0/2"
+    assert events == [FAIL] and g.score == 0
     # 변형: 상하 패들 + 내가 위쪽, 아래 표시
     g = GAMES["pong"](rng, {"vertical": True, "mine_left": True, "multi_ball": True, "hud_bottom": True})
-    assert g.n_balls in (2, 3) and g.hud_text() == "0:0/3"
+    assert g.n_balls in (2, 3) and g.hud_text() == "0/3"
     pix = g.pixels()
     assert (pix[56:64] == TEXT).any() and not (pix[:8] == TEXT).any()
     assert g.demo_action() in (None, (0, 1), (0, -1))
