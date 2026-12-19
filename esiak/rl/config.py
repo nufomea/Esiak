@@ -41,10 +41,12 @@ class RLTrainConfig:
     threads: int = 0                # CPU 연산 스레드 수 (0: PyTorch 기본값)
     # 커리큘럼: 클리어 조건 단계(goal_level)를 0 → env.goal_level 까지 올린 뒤 규칙 변형 확률을
     # env.rule_prob 의 절반 → env.rule_prob 로 올린다.  각 단계에서 curriculum_window 세션의 클리어율이
-    # curriculum_threshold 이상이면 다음 단계로.
+    # curriculum_threshold 이상이면 다음 단계로.  앞 curriculum_early_stages 단계(초반)에서는
+    # 목표 근접 보상을 주고 연습 프레임을 클리어 시간에서 뺀다 (env.early).
     curriculum: bool = True
     curriculum_threshold: float = 0.7
     curriculum_window: int = 200
+    curriculum_early_stages: int = 2
     seed: int = 0
     log_interval: int = 50
     save_interval: int = 1000

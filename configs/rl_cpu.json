@@ -37,7 +37,7 @@
     ],
     "black_frames": 2,
     "white_frames": 2,
-    "practice_frames": 128,
+    "practice_frames": 150,
     "real_frames": 600,
     "demo_prob": 0.5,
     "practice_alpha": 0.5,
@@ -48,11 +48,13 @@
     "rule_features": true,
     "rule_prob": 0.5,
     "goal_level": 2,
-    "step_penalty": -0.001,
+    "early": false,
+    "step_penalty": 0.0,
     "point_reward": 0.2,
     "clear_reward": 1.0,
     "speed_bonus": 1.0,
-    "fail_penalty": -0.2
+    "fail_penalty": 0.0,
+    "approach_reward": 0.02
   },
   "train": {
     "out_dir": "checkpoints/rl/memory_cpu",
@@ -85,6 +87,7 @@
     "curriculum": true,
     "curriculum_threshold": 0.7,
     "curriculum_window": 200,
+    "curriculum_early_stages": 2,
     "seed": 0,
     "log_interval": 20,
     "save_interval": 200,

@@ -81,6 +81,8 @@ class SessionMetrics:
         out["clear_time"] = float(np.mean(times)) if times else float("nan")
         out["practice_frames"] = float(np.mean([r["practice_frames"] for r in records]))
         out["skip_rate"] = float(np.mean([r["skipped"] for r in records]))
+        out["demo_frames"] = float(np.mean([r.get("demo_frames", 0) for r in records]))
+        out["mode_changes"] = float(np.mean([r.get("mode_changes", 0) for r in records]))
         for g in sorted({r["game"] for r in records}):
             rs = [r for r in records if r["game"] == g]
             ts = [r["clear_time"] for r in rs if r["cleared"]]
@@ -101,19 +103,22 @@ class Curriculum:
         stages = [(g, 0.0) for g in range(env.goal_level + 1)]
         if env.rule_prob > 0:
             stages += [(env.goal_level, env.rule_prob / 2), (env.goal_level, env.rule_prob)]
-        self.stages = stages if tc.curriculum else [(env.goal_level, env.rule_prob)]
+        # 앞 curriculum_early_stages 단계는 초반: 목표 근접 보상 + 연습 프레임을 시간에서 제외
+        stages = [(g, p, i < tc.curriculum_early_stages) for i, (g, p) in enumerate(stages)]
+        self.stages = stages if tc.curriculum else [(env.goal_level, env.rule_prob, False)]
         self.stage = min(stage, len(self.stages) - 1)
         self.window, self.threshold = tc.curriculum_window, tc.curriculum_threshold
         self.recent: deque = deque(maxlen=self.window)
 
     @property
-    def current(self) -> tuple[int, float]:
+    def current(self) -> tuple[int, float, bool]:
         return self.stages[self.stage]
 
     def update(self, records: list[dict]) -> bool:
         """이번 단계 설정으로 시작한 세션만 센다.  단계가 올라가면 True."""
-        g, p = self.current
-        self.recent.extend(r["cleared"] for r in records if r["goal_level"] == g and r["rule_prob"] == p)
+        g, p, early = self.current
+        self.recent.extend(r["cleared"] for r in records
+                           if r["goal_level"] == g and r["rule_prob"] == p and r.get("early", False) == early)
         if (self.stage + 1 < len(self.stages) and len(self.recent) == self.window
                 and np.mean(self.recent) >= self.threshold):
             self.stage += 1
@@ -122,16 +127,18 @@ class Curriculum:
         return False
 
     def describe(self) -> str:
-        g, p = self.current
-        return f"단계 {self.stage + 1}/{len(self.stages)} (클리어 조건 {g}, 규칙 {p:.2f})"
+        g, p, early = self.current
+        extra = ", 초반 보상" if early else ""
+        return f"단계 {self.stage + 1}/{len(self.stages)} (클리어 조건 {g}, 규칙 {p:.2f}{extra})"
 
 
 def apply_stage(cfg: RLConfig, ck: dict, which: str) -> str:
     """평가·영상의 환경 단계: final = 설정의 최종 단계(원래 클리어 조건·규칙), current = 체크포인트의 커리큘럼 단계."""
     if which == "final":
+        cfg.env.early = False
         return f"최종 단계 (클리어 조건 {cfg.env.goal_level}, 규칙 {cfg.env.rule_prob:.2f})"
     cur = Curriculum(cfg, ck.get("curriculum_stage", 0))
-    cfg.env.goal_level, cfg.env.rule_prob = cur.current
+    cfg.env.goal_level, cfg.env.rule_prob, cfg.env.early = cur.current
     return "학습 중 " + cur.describe()
 
 
@@ -333,6 +340,7 @@ def train(cfg: RLConfig) -> None:
                 wl = runner.write_losses[-20:]
                 row = {"update": update, "frames": runner.frame_count * tc.n_envs, "sessions": metrics.total,
                        "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
+                       "early": curriculum.current[2],
                        "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
                        "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
                        "fps": fps, "time_share": tm, **s}
@@ -345,7 +353,8 @@ def train(cfg: RLConfig) -> None:
                 msg += f"\n           {curriculum.describe()} | 세션 {metrics.total}"
                 if s:
                     msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어시간 {fmt(s['clear_time'], '.0f')} "
-                            f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f | "
+                            f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f(교과서 {s['demo_frames']:.0f}f) "
+                            f"변경 {s['mode_changes']:.1f} | "
                             + " ".join(f"{g} {fmt(s.get(g + '/clear_rate'), '.2f')}/{fmt(s.get(g + '/clear_time'), '.0f')}"
                                        for g in cfg.env.games))
                 print(msg, flush=True)

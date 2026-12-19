@@ -1,6 +1,6 @@
 """한 세션의 플레이를 GIF 영상으로 만든다 (모델이 실제로 어떻게 행동하는지 보기 위한 시각화).
 
-검은 화면 → 연습(교과서/시험 플레이) → 실전 → 종료까지 모델의 결정(연습 스킵 포함)을 그대로 녹화한다.
+검은 화면 → 연습(교과서/시험 플레이) → 실전 → 종료까지 모델의 결정(연습 스킵, 교과서↔테스트 전환 포함)을 그대로 녹화한다.
 각 영상 프레임 = [모델이 본 화면 | 모델이 예측한 다음 화면] + 아래 정보 줄
   (게임, 단계, 목표 진행, 누른 키 → 실제 실행된 키, 보상, 누적 보상, 실패 횟수, 규칙).
 반투명(연습) 화면은 체크무늬 위에 겹쳐 그려 투명도가 보이게 한다.
@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from PIL import GifImagePlugin, Image, ImageDraw, ImageFont
 
-from ..games.base import DECIDE, N_ACTIONS
+from ..games.base import CHANGE, DECIDE, N_ACTIONS
 from ..games.session import DEFAULT_PALETTE
 from .a2c import Runner, autocast_ctx, resolve_dtype
 from .config import RLConfig
@@ -20,7 +20,7 @@ from .model import GameModel
 
 N_LINES = 5  # 정보 줄 수
 MIN_WIDTH = 760  # 가장 긴 규칙 줄이 들어가는 폭
-KEYS_EN = ["none", "up", "down", "left", "right", "DECIDE"]
+KEYS_EN = ["none", "up", "down", "left", "right", "DECIDE", "CHANGE"]
 assert len(KEYS_EN) == N_ACTIONS
 
 
@@ -163,6 +163,8 @@ def iter_play_frames(model: GameModel, cfg: RLConfig, device: str, sessions: int
                          ("rules: " + rules) if info else "", "", ""]
                 if phase == "practice" and int(action[0]) == DECIDE:
                     lines[3] = f">> SKIP: model pressed DECIDE after {env.practice_t} practice frames -> real play"
+                elif phase == "practice" and int(action[0]) == CHANGE:
+                    lines[3] = f">> CHANGE: practice mode switched to {env.mode} at practice frame {env.practice_t}"
                 if recs:
                     r = recs[0]
                     lines[4] = (("CLEAR" if r["cleared"] else "FAILED (time limit)")
@@ -180,7 +182,8 @@ def summary_lines(records: list[dict]) -> list[str]:
              + (f", mean clear time {np.mean([r['clear_time'] for r in cleared]):.0f} frames" if cleared else "")]
     for i, r in enumerate(records):
         res = f"CLEAR {r['clear_time']:4d}" if r["cleared"] else "FAIL  ----"
-        lines.append(f"{i + 1:3d}. {r['game']:6s} {res}  (practice {r['practice_frames']:3d}{' skip' if r['skipped'] else '     '}, "
+        lines.append(f"{i + 1:3d}. {r['game']:6s} {res}  (practice {r['practice_frames']:3d}{' skip' if r['skipped'] else '     '}"
+                     f" demo {r.get('demo_frames', 0):3d} chg {r.get('mode_changes', 0)}, "
                      f"real {r['real_frames']:3d}, fails {r['fails']})  {r.get('rules_en', '')}")
     return lines
 

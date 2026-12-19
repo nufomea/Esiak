@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from esiak.games import GAMES, EnvConfig, SessionEnv, VecEnv
-from esiak.games.base import CLEAR, DECIDE, KEY_VEC, NOOP, POINT
+from esiak.games.base import CHANGE, CLEAR, DECIDE, FAIL, KEY_VEC, NOOP, POINT, TEXT
 from esiak.model.memory import MemoryAdam, MemoryState
 from esiak.rl.a2c import Curriculum, Runner, evaluate, resolve_dtype, train
 from esiak.rl.config import RLConfig, parse_rl_config
@@ -103,10 +103,10 @@ def test_game_model_shapes_and_param_parity():
     frames = torch.rand(3, cfg.vision.frames, 4, 64, 64)
     acts = torch.zeros(3, cfg.vision.frames, dtype=torch.long)
     logits, value, ph = m(frames, acts, m.init_memory_state(3))
-    assert logits.shape == (3, 6) and value.shape == (3,)
+    assert logits.shape == (3, 7) and value.shape == (3,)
     assert m.predict_next(ph, torch.zeros(3, dtype=torch.long)).shape == (3, 4, 64, 64)
     logits_b, _, _ = b(frames, acts)
-    assert logits_b.shape == (3, 6)
+    assert logits_b.shape == (3, 7)
 
 
 def test_memory_write_reduces_prediction_loss():
@@ -171,12 +171,13 @@ def test_goal_levels_and_point_events():
     rng = np.random.default_rng(0)
     for name, cls in GAMES.items():
         assert cls(rng, goal_level=0).goal == 1 and cls(rng).goal == cls.GOALS[-1]
-    # 스네이크: 먹이 바로 앞에 두고 먹으면 POINT, 목표에 도달하면 CLEAR
-    g = GAMES["snake"](rng, goal_level=1)          # 먹이 3 개
+    # 스네이크: 사과 바로 앞에 두고 먹으면 POINT, 목표 길이(5 + 3)에 도달하면 CLEAR
+    g = GAMES["snake"](rng, goal_level=1)          # 사과 3 개
+    assert len(g.body) == 5 and len(g.apples) == 3 and g.hud_text() == "8"
     events = []
     for _ in range(3):
         hy, hx = g.body[0]
-        g.food = (hy, hx + 1)
+        g.apples[0] = (hy, hx + 1)
         events.append(g.step((0, 1), False))
     assert events == [POINT, POINT, CLEAR] and g.progress == 3
 
@@ -191,7 +192,7 @@ def test_speed_bonus_and_point_reward():
     env.step(DECIDE)                                 # 실전으로
     hy, hx = env.game.body[0]
     env.game.dir = (0, 1)
-    env.game.food = (hy, hx + 1)
+    env.game.apples[0] = (hy, hx + 1)
     _, reward, _, new, rec = env.step(NOOP)          # 실전 1 프레임 만에 클리어
     total = rec["practice_frames"] + rec["real_frames"]
     assert rec["cleared"] and rec["clear_time"] == total and new
@@ -202,25 +203,128 @@ def test_speed_bonus_and_point_reward():
     env.step(NOOP), env.step(NOOP), env.step(DECIDE)
     hy, hx = env.game.body[0]
     env.game.dir = (0, 1)
-    env.game.food = (hy, hx + 1)
+    env.game.apples[0] = (hy, hx + 1)
     _, reward, _, _, rec = env.step(NOOP)
     assert rec is None and abs(reward - (cfg.step_penalty + 0.2)) < 1e-6
+
+
+def test_change_key_toggles_practice_mode():
+    cfg = EnvConfig(black_frames=1, practice_frames=6, real_frames=50, demo_prob=1.0, rule_prob=0.0)
+    env = SessionEnv(cfg, seed=0)
+    env.step(NOOP)
+    assert env.phase == "practice" and env.mode == "demo"
+    _, _, executed, _, _ = env.step(CHANGE)
+    assert env.mode == "test" and executed == CHANGE
+    env.step(NOOP)
+    env.step(CHANGE)
+    assert env.mode == "demo"
+    env.step(NOOP), env.step(NOOP)
+    env.step(NOOP)                                   # 연습 6 프레임 상한 → 실전
+    assert env.phase == "real"
+    env.step(CHANGE)                                 # 실전에서는 아무 일도 없음
+    assert env.phase == "real"
+    for _ in range(60):
+        _, _, _, _, rec = env.step(NOOP)
+        if rec:
+            break
+    assert rec["mode_changes"] == 2 and rec["practice_mode"] == "demo" and rec["demo_frames"] == 3
+
+
+def test_pong_opponent_scores_and_fails():
+    rng = np.random.default_rng(0)
+    g = GAMES["pong"](rng, goal_level=1)            # 2 점 내기
+    events = []
+    for _ in range(400):
+        g.me = 1 if g.balls[0]["m"] > g.M // 2 else g.M - 1 - 6   # 일부러 공에서 멀리
+        e = g.step(None, False)
+        if e:
+            events.append(e)
+            break
+    assert events == [FAIL] and g.opp_score == 2 and g.score == 0
+    assert g.hud_text() == "2:0/2"
+    # 변형: 상하 패들 + 내가 위쪽, 아래 표시
+    g = GAMES["pong"](rng, {"vertical": True, "mine_left": True, "multi_ball": True, "hud_bottom": True})
+    assert g.n_balls in (2, 3) and g.hud_text() == "0:0/3"
+    pix = g.pixels()
+    assert (pix[56:64] == TEXT).any() and not (pix[:8] == TEXT).any()
+    assert g.demo_action() in (None, (0, 1), (0, -1))
+
+
+def test_pong_boost():
+    rng = np.random.default_rng(1)
+    g = GAMES["pong"](rng, {"boost": True})
+    b = g.balls[0]
+    b.update(m=g.me + 2, t=g.me_t - 1, vm=0, vt=1)
+    g.step(None, True)                               # 패들에 닿는 순간 결정 키
+    assert b["boost"] > 0 and b["vt"] == -1
+    t0 = b["t"]
+    g.step(None, False)
+    assert t0 - b["t"] == 2                          # 2 배 속도
+
+
+def test_dodge_inverted_scoring():
+    rng = np.random.default_rng(0)
+    g = GAMES["dodge"](rng, {"inverted": True}, goal_level=1)
+    g.bullets = []
+    g.coin = (g.py, g.px)                            # 점수 0 에서 코인 → 음수 → 실패
+    assert g.step(None, False) == FAIL
+    g.reset()
+    g.bullets = [{"y": g.py, "x": g.px, "vy": 0, "vx": 0, "kind": "straight", "c": 0, "id": 99}]
+    g.coin = (g.y0 + 1, 1)
+    assert g.step(None, False) == POINT and g.score == 1 and g.hud_text() == "1/3"
+    g2 = GAMES["dodge"](rng)
+    g2.bullets = [{"y": g2.py, "x": g2.px, "vy": 0, "vx": 0, "kind": "straight", "c": 0, "id": 1}]
+    assert g2.step(None, False) == FAIL              # 기본: 탄에 맞으면 실패
+
+
+def test_approach_reward_only_when_early():
+    for early in (False, True):
+        cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("snake",), early=early,
+                        approach_reward=0.05)
+        env = SessionEnv(cfg, seed=0)
+        env.step(NOOP)
+        g = env.game
+        hy, hx = g.body[0]
+        g.apples = [(hy, hx + 5)]
+        rewards = [env.step(NOOP)[1] for _ in range(3)]
+        assert rewards == ([0.0, 0.05, 0.05] if early else [0.0, 0.0, 0.0])
+        g.dir = (1, 0)                                # 멀어져도 벌점 없음
+        assert env.step(NOOP)[1] == 0.0
+        assert all(r >= 0 for r in rewards)
+
+
+def test_early_excludes_practice_from_clear_time():
+    for early in (False, True):
+        cfg = EnvConfig(black_frames=1, practice_frames=50, real_frames=100, rule_prob=0.0, games=("snake",),
+                        goal_level=0, early=early, approach_reward=0.0)
+        env = SessionEnv(cfg, seed=0)
+        env.step(NOOP)
+        for _ in range(10):
+            env.step(NOOP)
+        env.step(DECIDE)
+        hy, hx = env.game.body[0]
+        env.game.dir = (0, 1)
+        env.game.apples[0] = (hy, hx + 1)
+        _, reward, _, _, rec = env.step(NOOP)
+        expect = 1 + (1 - 1 / 100) if early else 1 + (1 - 12 / 150)
+        assert rec["cleared"] and abs(reward - expect) < 1e-6 and rec["clear_time"] == 12
 
 
 def test_curriculum_stages_and_vecenv_stage():
     cfg = tiny_rl_cfg()
     cfg.train.curriculum_window = 4
     cur = Curriculum(cfg)
-    assert cur.stages == [(0, 0.0), (1, 0.0), (2, 0.0), (2, 0.25), (2, 0.5)]
-    rec = lambda c, g=0, p=0.0: {"cleared": c, "goal_level": g, "rule_prob": p}
+    assert cur.stages == [(0, 0.0, True), (1, 0.0, True), (2, 0.0, False), (2, 0.25, False), (2, 0.5, False)]
+    rec = lambda c, g=0, p=0.0, e=True: {"cleared": c, "goal_level": g, "rule_prob": p, "early": e}
     assert not cur.update([rec(True)] * 3 + [rec(True, 1)])     # 다른 단계 세션은 세지 않음
-    assert cur.update([rec(True)]) and cur.current == (1, 0.0)
+    assert cur.update([rec(True)]) and cur.current == (1, 0.0, True)
     assert not cur.update([rec(False, 1)] * 4)
     venv = VecEnv(2, cfg.env, seed=0)
-    venv.set_stage(0, 0.0)
+    venv.set_stage(0, 0.0, True)
     assert cfg.env.goal_level == 2 and venv.envs[0].cfg.goal_level == 0   # 원래 설정은 그대로
+    assert venv.envs[0].cfg.early and not cfg.env.early
     cfg.train.curriculum = False
-    assert Curriculum(cfg).stages == [(2, 0.5)]
+    assert Curriculum(cfg).stages == [(2, 0.5, False)]
 
 
 def test_dtype_selection_cpu():
