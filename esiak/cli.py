@@ -34,6 +34,7 @@ HELP = """명령어 (괄호 [] 는 생략 가능, 모델은 memory 또는 baseli
                                      예) video memory sessions=5 fps=2
                                      real = 실전만, skip = 건너뛸 세션 수, final = 최종 단계 (기본: 학습 중 단계)
   status [모델]                      학습 기록 요약 (업데이트, 커리큘럼 단계, 최근 클리어율)
+                                     학습 곡선 그래프는 저장 폴더의 train_curves.png (저장할 때마다 갱신)
   where                              저장 폴더 위치 (Kaggle 체크포인트를 쓰려면 ckpt.pt 를 여기에 복사)
   help                               이 도움말
   exit                               종료
@@ -155,8 +156,8 @@ def print_summary(s: dict, games) -> None:
     if not s:
         print("  (기록된 세션 없음)")
         return
-    print(f"  클리어율 {fmt(s.get('clear_rate'))} | 평균 클리어 시간 {fmt(s.get('clear_time'), '.0f')} 프레임 "
-          f"| 스킵 {fmt(s.get('skip_rate'))} | 연습 {fmt(s.get('practice_frames'), '.0f')} 프레임")
+    print(f"  클리어율 {fmt(s.get('clear_rate'))} | 평균 클리어 프레임(실전) {fmt(s.get('clear_time'), '.0f')} "
+          f"| 평균 실패 {fmt(s.get('fails'), '.1f')}회")
     for g in games:
         if f"{g}/n" in s:
             print(f"    {g:6s} 클리어율 {fmt(s.get(g + '/clear_rate'))}  클리어 시간 {fmt(s.get(g + '/clear_time'), '.0f')}"

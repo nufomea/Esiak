@@ -5,23 +5,29 @@ import numpy as np
 import torch
 
 from esiak.games import GAMES, EnvConfig, SessionEnv, VecEnv
-from esiak.games.base import CHANGE, CLEAR, DECIDE, FAIL, HIT, KEY_VEC, NOOP, POINT, TEXT
+from esiak.games.base import CLEAR, DECIDE, FAIL, HIT, KEY_VEC, NOOP, POINT, TEXT
 from esiak.model.memory import MemoryAdam, MemoryState
 from esiak.rl.ppo import Curriculum, Runner, evaluate, resolve_dtype, train
 from esiak.rl.config import RLConfig, parse_rl_config
-from esiak.rl.model import GameModel
+from esiak.rl.model import GameModel, combine_deltas
 
 
 def tiny_rl_cfg(tmp_path=None, use_memory=True) -> RLConfig:
     argv = ["--d_model", "32", "--n_layers", "2", "--n_heads", "2", "--expert_hidden", "32",
             "--memory_hidden", "32", "--frames", "2", "--n_envs", "2",
-            "--rollout_len", "4", "--memory_write_every", "4", "--practice_frames", "8", "--real_frames", "30",
+            "--rollout_len", "4", "--memory_long_every", "4", "--practice_frames", "8", "--real_frames", "30",
             "--log_interval", "1", "--save_interval", "2", "--total_updates", "3", "--device", "cpu",
             "--use_memory", str(use_memory).lower()]
     if tmp_path is not None:
         argv += ["--out_dir", str(tmp_path)]
     cfg, _ = parse_rl_config(argv)
     return cfg
+
+
+def E(**kw) -> EnvConfig:
+    """프레임 단위로 확인하는 테스트용 환경 설정 (키 반복 없음)."""
+    kw.setdefault("action_repeat", 1)
+    return EnvConfig(**kw)
 
 
 # ---------------------------------------------------------------- 기억 상태 (행별)
@@ -49,23 +55,51 @@ def test_key_mapping_roundtrip():
         assert env.canonical_move(NOOP) is None and env.canonical_move(DECIDE) is None
 
 
-def test_session_phases_and_skip():
-    cfg = EnvConfig(black_frames=2, practice_frames=10, real_frames=5, practice_alpha=0.5)
+def test_session_phases_and_practice():
+    cfg = E(black_frames=2, practice_frames=10, real_frames=5)
     env = SessionEnv(cfg, seed=0)
     obs = env.render()
-    assert np.all(obs[:3] == 0) and np.all(obs[3] == 1)                  # 검은 화면
+    assert obs.shape == (3, 64, 64) and np.all(obs == 0)                 # 검은 화면 (RGB)
     env.step(NOOP), env.step(NOOP)
-    assert env.phase == "practice" and np.allclose(env.render()[3], 0.5)  # 반투명
-    obs, _, executed, new, rec = env.step(DECIDE)                        # 결정 키 = 실전으로
-    assert env.phase == "real" and np.allclose(obs[3], 1.0) and executed == DECIDE
+    assert env.phase == "practice" and env.in_practice and env.kind == 0
+    for i in range(10):                                                  # 연습 10 프레임 고정 (스킵 없음)
+        assert env.phase in ("practice", "white")
+        demo_key = env.key_for(env.game.demo_action()) if env.phase == "practice" else None
+        _, r, executed, new, rec = env.step(DECIDE)                      # 모델 키는 무시
+        if demo_key is not None:
+            assert env.kind == 1 and executed == demo_key and r == 0.0
+    assert env.phase == "real" and not env.in_practice
     recs = []
     for _ in range(20):
         _, _, _, new, rec = env.step(NOOP)
+        assert env.kind == 2
         if rec is not None:
             recs.append(rec)
             assert new and env.phase == "black"
             break
-    assert recs and recs[0]["skipped"] and recs[0]["real_frames"] <= 5
+    assert recs and recs[0]["real_frames"] <= 5 and recs[0]["practice_frames"] == 10 and "skipped" not in recs[0]
+
+
+def test_action_repeat():
+    cfg = EnvConfig(black_frames=2, practice_frames=0, real_frames=100, rule_prob=0.0, games=("snake",),
+                    step_penalty=-0.001, approach_reward=0.0, action_repeat=2)
+    env = SessionEnv(cfg, seed=0)
+    env.step(NOOP)                                    # 검은 화면 2 프레임을 한 번에
+    assert env.phase == "real" and env.frames_done == 2
+    _, r, _, _, _ = env.step(NOOP)
+    assert env.real_t == 2 and env.frames_done == 2 and abs(r + 0.002) < 1e-9
+    # 연습: 교과서가 키를 바꾸면 반복을 끊는다
+    env = SessionEnv(EnvConfig(black_frames=1, practice_frames=40, action_repeat=2), seed=3)
+    env.step(NOOP)
+    total, steps = 0, 0
+    while env.phase != "real":
+        env.step(NOOP)
+        total += env.frames_done
+        steps += 1
+    assert total >= 40 and steps < total                # 대부분 2 프레임씩
+    v = VecEnv(2, EnvConfig(), seed=0)
+    res = v.step([NOOP, NOOP])
+    assert res.obs.shape == (2, 3, 64, 64) and res.kind.shape == (2,) and res.practice.dtype == bool
 
 
 def test_input_flip_rendering():
@@ -79,13 +113,14 @@ def test_input_flip_rendering():
 
 
 def test_demo_policies_clear():
-    cfg = EnvConfig(rule_prob=1.0, practice_frames=0, real_frames=600)
+    cfg = E(rule_prob=1.0, practice_frames=0, real_frames=600)
     for g in ("pong", "snake", "dodge"):
         cfg.games = (g,)
         cleared = 0
         for seed in range(5):
             env = SessionEnv(cfg, seed)
             env.step(NOOP), env.step(NOOP)
+            assert env.phase == "real"
             for _ in range(600):
                 _, _, _, _, rec = env.step(env.key_for(env.game.demo_action()))
                 if rec is not None:
@@ -100,34 +135,72 @@ def test_game_model_shapes_and_param_parity():
     base = tiny_rl_cfg(use_memory=False)
     m, b = GameModel(cfg.model, cfg.vision), GameModel(base.model, base.vision)
     assert m.num_params() == b.num_params()     # 기억 모델과 비교 모델은 같은 크기
-    frames = torch.rand(3, cfg.vision.frames, 4, 64, 64)
+    frames = torch.rand(3, cfg.vision.frames, 3, 64, 64)
     acts = torch.zeros(3, cfg.vision.frames, dtype=torch.long)
-    logits, value, ph = m(frames, acts, m.init_memory_state(3))
-    assert logits.shape == (3, 7) and value.shape == (3,)
-    assert m.predict_next(ph, torch.zeros(3, dtype=torch.long)).shape == (3, 4, 64, 64)
-    logits_b, _, _ = b(frames, acts)
-    assert logits_b.shape == (3, 7)
+    prac = torch.tensor([True, False, True])
+    long, short = m.init_memory_state(3), m.init_memory_state(3, n_layers=1)
+    assert len(short.deltas) == 1
+    logits, value, ph = m(frames, acts, prac, combine_deltas(long.deltas, short.deltas, 2))
+    assert logits.shape == (3, 6) and value.shape == (3,)
+    assert m.predict_next(ph, torch.zeros(3, dtype=torch.long)).shape == (3, 3, 64, 64)
+    logits_b, _, _ = b(frames, acts, prac)
+    assert logits_b.shape == (3, 6)
+    # 연습 토큰이 출력에 영향을 준다
+    l2, _, _ = m(frames, acts, ~prac)
+    assert not torch.allclose(logits, l2)
+    # 다음 프레임 예측의 행동 임베딩은 입력 행동 임베딩과 따로
+    assert m.next_action_emb.weight.data_ptr() != m.action_emb.weight.data_ptr()
 
 
-def test_memory_write_reduces_prediction_loss():
+def _write_inputs(m, B, W=None):
+    torch.manual_seed(3)
+    K = m.vcfg.frames
+    shape = (B,) if W is None else (B, W)
+    n = B * (W or 1)
+    frames, acts = torch.rand(n, K, 3, 64, 64), torch.zeros(n, K, dtype=torch.long)
+    with torch.no_grad():
+        attn0 = m(frames, acts, torch.zeros(n, dtype=torch.bool), return_attn0=True)[3]
+    return (attn0.view(*shape, *attn0.shape[1:]), torch.randint(0, 6, shape), torch.rand(*shape, 3, 64, 64),
+            torch.ones(shape))
+
+
+def test_memory_writes_reduce_loss_and_freeze_main():
     torch.manual_seed(0)
     cfg = tiny_rl_cfg()
     cfg.model.memory_lr = 1e-2
     m = GameModel(cfg.model, cfg.vision)
-    B, W, K = 2, 4, cfg.vision.frames
-    frames = torch.rand(B * W, K, 4, 64, 64)
-    acts = torch.zeros(B * W, K, dtype=torch.long)
-    wx = m.write_input(frames, acts).view(B, W, m.n_patches, -1)
-    exe = torch.zeros(B, W, dtype=torch.long)
-    nxt = torch.rand(B, W, 4, 64, 64)
+    before = {n: p.detach().clone() for n, p in m.named_parameters()}
+    B, W = 2, 4
+    # 장기: 모델 전체, 환경마다 W 개 전이
+    attn0, exe, nxt, aw = _write_inputs(m, B, W)
     valid = torch.ones(B, W, dtype=torch.bool)
     valid[1] = False                              # 2번째 환경은 기록하지 않음
-    st = m.init_memory_state(B)
-    first = m.memory_write(st, wx, exe, nxt, valid)
+    long = m.init_memory_state(B)
+    first = m.write_long(long, None, attn0, exe, nxt, aw, valid)
     for _ in range(10):
-        last = m.memory_write(st, wx, exe, nxt, valid)
+        last = m.write_long(long, None, attn0, exe, nxt, aw, valid)
     assert last[0] < first[0]
-    assert st.steps.tolist() == [11, 0] and torch.all(st.deltas[0]["w1"][1] == 0)
+    assert long.steps.tolist() == [11, 0] and torch.all(long.deltas[0]["w1"][1] == 0)
+    assert len(long.deltas) == 2 and long.deltas[1]["w1"][0].abs().sum() > 0   # 모든 레이어 갱신
+    # 단기: 앞쪽 1 레이어만, 환경마다 전이 1 개
+    a1, e1, n1, w1 = _write_inputs(m, B)
+    short = m.init_memory_state(B, n_layers=1)
+    v1 = torch.tensor([True, False])
+    f = m.write_short(short, long, a1, e1, n1, w1, v1)
+    for _ in range(10):
+        l = m.write_short(short, long, a1, e1, n1, w1, v1)
+    assert l[0] < f[0] and short.steps.tolist() == [11, 0] and len(short.deltas) == 1
+    assert all(p.grad is None and torch.equal(p, before[n]) for n, p in m.named_parameters())
+
+
+def test_memory_loss_action_weight():
+    cfg = tiny_rl_cfg()
+    m = GameModel(cfg.model, cfg.vision)
+    attn0, exe, nxt, _ = _write_inputs(m, 2)
+    deltas = [None] * 2
+    zero = m.memory_loss(attn0, deltas, 2, exe, nxt, torch.zeros(2))
+    one = m.memory_loss(attn0, deltas, 2, exe, nxt, torch.ones(2))
+    assert torch.all(one - zero > 1.0)            # 처음 정책은 거의 균등 → CE ≈ ln 6
 
 
 # ---------------------------------------------------------------- 학습 / 평가
@@ -140,10 +213,9 @@ def test_runner_resets_memory_on_new_session():
     seen_new = False
     for _ in range(12):
         a, _, _, _ = r.act(grad=False)
-        _, _, _, recs = r.step_env(a)
-        if recs:
+        if r.step_env(a).records:
             seen_new = True
-    assert seen_new and r.write_losses
+    assert seen_new and r.short_losses and r.long_losses
 
 
 def test_ppo_train_resume_and_eval(tmp_path, capsys):
@@ -171,10 +243,10 @@ def test_ppo_replays_rollout_memory_exactly(tmp_path):
     에폭 1, 미니배치 1 이면 갱신 전에 한 번만 계산하므로 KL 과 클리핑 비율이 0."""
     cfg = tiny_rl_cfg(tmp_path)
     t = cfg.train
-    t.rollout_len, t.memory_write_every, t.ppo_epochs, t.ppo_minibatches = 12, 3, 1, 1
+    t.rollout_len, t.memory_long_every, t.ppo_epochs, t.ppo_minibatches = 12, 3, 1, 1
     cfg.model.memory_lr = 0.3                                     # 기억이 크게 바뀌도록
     t.total_updates, t.log_interval = 2, 1
-    cfg.env.real_frames, cfg.env.practice_frames = 4, 2            # 롤아웃 도중 세션이 바뀌어 기억이 초기화됨
+    cfg.env.real_frames, cfg.env.practice_frames = 8, 4            # 롤아웃 도중 세션이 바뀌어 기억이 초기화됨
     train(cfg)
     hist = torch.load(os.path.join(tmp_path, "ckpt.pt"), weights_only=False)["history"]
     assert all(abs(r["approx_kl"]) < 1e-5 and r["clip_frac"] == 0.0 for r in hist)
@@ -197,24 +269,22 @@ def test_goal_levels_and_point_events():
 
 
 def test_speed_bonus_and_point_reward():
-    cfg = EnvConfig(practice_frames=10, real_frames=100, rule_prob=0.0, games=("snake",), goal_level=0,
-                    clear_reward=1.0, speed_bonus=1.0, point_reward=0.2)
+    cfg = E(black_frames=2, practice_frames=4, real_frames=100, rule_prob=0.0, games=("snake",), goal_level=0,
+            clear_reward=1.0, speed_bonus=1.0, point_reward=0.2)
     env = SessionEnv(cfg, seed=0)
     env.step(NOOP), env.step(NOOP)
-    for _ in range(4):
-        env.step(NOOP)                               # 연습 4 프레임 (테스트/시범 무관하게 시간에 포함)
-    env.step(DECIDE)                                 # 실전으로
+    while env.phase != "real":
+        env.step(NOOP)                               # 연습 (시간에 포함하지 않음)
     hy, hx = env.game.body[0]
     env.game.dir = (0, 1)
     env.game.apples[0] = (hy, hx + 1)
     _, reward, _, new, rec = env.step(NOOP)          # 실전 1 프레임 만에 클리어
-    total = rec["practice_frames"] + rec["real_frames"]
-    assert rec["cleared"] and rec["clear_time"] == total and new
-    assert abs(reward - (cfg.step_penalty + 1.0 * (1 + 1.0 * (1 - total / 110)))) < 1e-6
+    assert rec["cleared"] and rec["clear_time"] == 1 and rec["practice_frames"] == 4 and new
+    assert abs(reward - (cfg.step_penalty + 1.0 * (1 + 1.0 * (1 - 1 / 100)))) < 1e-6
     # 중간 목표
-    cfg.goal_level = 4
+    cfg = E(black_frames=2, practice_frames=0, real_frames=100, rule_prob=0.0, games=("snake",), point_reward=0.2)
     env = SessionEnv(cfg, seed=1)
-    env.step(NOOP), env.step(NOOP), env.step(DECIDE)
+    env.step(NOOP), env.step(NOOP)
     hy, hx = env.game.body[0]
     env.game.dir = (0, 1)
     env.game.apples[0] = (hy, hx + 1)
@@ -222,26 +292,15 @@ def test_speed_bonus_and_point_reward():
     assert rec is None and abs(reward - (cfg.step_penalty + 0.2)) < 1e-6
 
 
-def test_change_key_toggles_practice_mode():
-    cfg = EnvConfig(black_frames=1, practice_frames=6, real_frames=50, demo_prob=1.0, rule_prob=0.0)
+def test_fail_penalty():
+    cfg = E(black_frames=1, practice_frames=0, rule_prob=0.0, games=("dodge",), step_penalty=0.0, approach_reward=0.0)
+    assert cfg.fail_penalty == -0.2
     env = SessionEnv(cfg, seed=0)
     env.step(NOOP)
-    assert env.phase == "practice" and env.mode == "demo"
-    _, _, executed, _, _ = env.step(CHANGE)
-    assert env.mode == "test" and executed == CHANGE
-    env.step(NOOP)
-    env.step(CHANGE)
-    assert env.mode == "demo"
-    env.step(NOOP), env.step(NOOP)
-    env.step(NOOP)                                   # 연습 6 프레임 상한 → 실전
-    assert env.phase == "real"
-    env.step(CHANGE)                                 # 실전에서는 아무 일도 없음
-    assert env.phase == "real"
-    for _ in range(60):
-        _, _, _, _, rec = env.step(NOOP)
-        if rec:
-            break
-    assert rec["mode_changes"] == 2 and rec["practice_mode"] == "demo" and rec["demo_frames"] == 3
+    g = env.game
+    g.bullets = [{"y": g.py, "x": g.px, "vy": 0, "vx": 0, "kind": "straight", "c": 0, "id": 1}]
+    _, r, _, _, _ = env.step(NOOP)
+    assert r == -0.2 and env.phase == "white" and env.fails == 1
 
 
 def test_pong_miss_is_fail():
@@ -265,18 +324,17 @@ def test_pong_miss_is_fail():
 
 
 def test_step_penalty_real_only():
-    cfg = EnvConfig(black_frames=1, practice_frames=3, rule_prob=0.0, games=("snake",), step_penalty=-0.001,
-                    approach_reward=0.0, demo_prob=1.0)
+    cfg = E(black_frames=1, practice_frames=1, rule_prob=0.0, games=("snake",), step_penalty=-0.001,
+            approach_reward=0.0)
     env = SessionEnv(cfg, seed=0)
     assert env.step(NOOP)[1] == 0.0                  # 검은 화면
     assert env.step(NOOP)[1] == 0.0                  # 연습
-    env.step(DECIDE)
     assert env.phase == "real" and env.step(NOOP)[1] == -0.001
 
 
 def test_pong_hit_reward():
-    cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("pong",), hit_reward=0.5, approach_reward=0.0,
-                    step_penalty=0.0)
+    cfg = E(black_frames=1, practice_frames=0, rule_prob=0.0, games=("pong",), hit_reward=0.5, approach_reward=0.0,
+            step_penalty=0.0)
     env = SessionEnv(cfg, seed=0)
     env.step(NOOP)
     g = env.game
@@ -314,10 +372,10 @@ def test_dodge_inverted_scoring():
     assert g2.step(None, False) == FAIL              # 기본: 탄에 맞으면 실패
 
 
-def test_approach_reward_only_when_early():
+def test_approach_reward_symmetric_and_respawn():
     for early in (False, True):
-        cfg = EnvConfig(black_frames=1, practice_frames=0, rule_prob=0.0, games=("snake",), early=early,
-                        approach_reward=0.05, step_penalty=0.0)
+        cfg = E(black_frames=1, practice_frames=0, rule_prob=0.0, games=("snake",), early=early,
+                approach_reward=0.05, step_penalty=0.0, fail_penalty=0.0)
         env = SessionEnv(cfg, seed=0)
         env.step(NOOP)
         g = env.game
@@ -325,31 +383,19 @@ def test_approach_reward_only_when_early():
         g.apples = [(hy, hx + 5)]
         rewards = [env.step(NOOP)[1] for _ in range(3)]
         assert rewards == ([0.0, 0.05, 0.05] if early else [0.0, 0.0, 0.0])
-        g.dir = (1, 0)                                # 멀어져도 벌점 없음
-        assert env.step(NOOP)[1] == 0.0
-        assert all(r >= 0 for r in rewards)
-    # 죽었다 살아나도 같은 목표로는 이미 기록한 최단 거리보다 가까워질 때만 보상
-    g.reset()
-    hy, hx = g.body[0]
-    g.apples = [(hy, hx + 5)]
-    assert [env.step(NOOP)[1] for _ in range(3)] == [0.0, 0.0, 0.0]
-
-
-def test_early_excludes_practice_from_clear_time():
-    for early in (False, True):
-        cfg = EnvConfig(black_frames=1, practice_frames=50, real_frames=100, rule_prob=0.0, games=("snake",),
-                        goal_level=0, early=early, approach_reward=0.0, step_penalty=0.0)
-        env = SessionEnv(cfg, seed=0)
-        env.step(NOOP)
-        for _ in range(10):
-            env.step(NOOP)
-        env.step(DECIDE)
-        hy, hx = env.game.body[0]
-        env.game.dir = (0, 1)
-        env.game.apples[0] = (hy, hx + 1)
-        _, reward, _, _, rec = env.step(NOOP)
-        expect = 1 + (1 - 1 / 100) if early else 1 + (1 - 12 / 150)
-        assert rec["cleared"] and abs(reward - expect) < 1e-6 and rec["clear_time"] == 12
+        g.dir = (1, 0)                                # 멀어지면 벌점 (대칭)
+        assert env.step(NOOP)[1] == (-0.05 if early else 0.0)
+    # 죽고 다시 시작해 멀어진 것도 벌점 → 다가갔다 죽기를 반복해도 이득 없음
+    env.cfg.white_frames = 1
+    env.prev = (g.shaping_target()[0], 2)               # 죽기 직전 목표까지 2 칸
+    env._begin_white("real")
+    _, r, _, _, _ = env.step(NOOP)                      # 흰 화면 1 프레임 → 재시작
+    assert env.phase == "real" and env.prev is not None
+    assert abs(r - 0.05 * (2 - env.prev[1])) < 1e-9 and r < 0
+    env.cfg.approach_respawn = False
+    env.prev = (g.shaping_target()[0], 2)
+    env._begin_white("real")
+    assert env.step(NOOP)[1] == 0.0
 
 
 def test_curriculum_stages_and_vecenv_stage():
@@ -384,7 +430,7 @@ def test_play_video(tmp_path):
     m = GameModel(cfg.model, cfg.vision)
     path = tmp_path / "play.gif"
     n, recs = make_video(m, cfg, "cpu", str(path), sessions=1, fps=4, seed=0, scale=2)
-    assert len(recs) == 1 and n >= 12
+    assert len(recs) == 1 and n >= 6            # 영상 한 프레임 = 결정 한 번 (키 반복 2 프레임)
     im = Image.open(path)
     assert im.n_frames == n and im.info["duration"] == 250   # GIF 는 1/100 초 단위
     sizes = set()

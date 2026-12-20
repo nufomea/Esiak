@@ -8,7 +8,7 @@ train : --model memory | baseline | both (기본 memory: 기억 모델에 집중
         /kaggle/input 의 같은 모델 체크포인트(rl/<모델>/ckpt.pt) 중 update 가 가장 큰 것에서 이어서 학습하고
         /kaggle/working/rl/<모델>/ckpt.pt 에 저장한다.  시간 제한(기본 11시간)이 되면 저장 후 정상 종료.
         한 모델이면 CPU 코어를 모두 쓴다.  both 는 두 모델을 동시에 학습한다 (CPU: 코어를 반씩, GPU 2 개: 하나씩).
-        로그: rl/<모델>/train.log
+        로그: rl/<모델>/train.log (화면에도 같이 출력), 학습 곡선: rl/<모델>/train_curves.png (저장할 때마다 갱신)
         학습이 끝나면 모델마다 플레이 영상(rl/<모델>/play.gif, 연속 3 세션)을 만든다 (--no_video 로 끔).
         다음 세션에서는 이전 버전의 출력을 입력(Add Input)으로 붙이고 다시 실행하면 이어서 학습한다.
 eval  : 메인 파라미터 고정, 기억 신경망만 갱신하며 평가 → rl/<모델>/eval*.json
@@ -37,6 +37,22 @@ INPUT = os.environ.get("ESIAK_KAGGLE_INPUT", "/kaggle/input")
 def run(cmd: list[str]) -> None:
     print("$", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, cwd=REPO)
+
+
+def run_tee(cmd: list[str], log_path: str) -> None:
+    """명령을 실행하며 출력을 화면과 로그 파일에 함께 쓴다 (이어서 학습하면 로그 파일 뒤에 이어 붙임)."""
+    print("$", " ".join(cmd), f"| tee -a {log_path}", flush=True)
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    with open(log_path, "a", encoding="utf-8") as log:
+        p = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace", bufsize=1)
+        for line in p.stdout:
+            sys.stdout.write(line)
+            log.write(line)
+            log.flush()
+        code = p.wait()
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
 
 
 def py(script: str, *args: str) -> None:
@@ -130,7 +146,7 @@ def stage_rl(args) -> None:
             cmd = rl_cmd(n, outs[n], args, args.hours / len(names))
             if cpu:  # 한 모델에 코어를 모두
                 cmd += ["--device", "cpu", "--threads", str(cores)]
-            run(cmd)
+            run_tee(cmd, os.path.join(outs[n], "train.log"))
     if not args.no_video:  # 학습이 끝나면 모델마다 플레이 영상 하나씩
         args.train_args = []
         stage_video(args)

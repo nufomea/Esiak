@@ -6,10 +6,9 @@
 * 가중치 = **학습되는 초기값 W0** (메인 파라미터) + **환경별 변화량 Δ** (MemoryState).
   - 세션이 시작되면 Δ = 0, 즉 모든 환경이 같은 기본값 W0 에서 출발한다.
   - 배치의 환경(게임)마다 Δ 를 따로 가지므로 겪은 일이 다르면 기억도 달라진다.
-* 기록(write): 1번 레이어 어텐션을 거친 토큰 → 기억_1 → ... → 기억_L (각 레이어의 FFN 앞 RMSNorm 과
-  잔차 연결을 공유) → 최종 norm → 출력 헤드로 이루어진 "작은 기억 모델" 로 예측 과제(게임 모델: 다음 화면
-  예측) 를 풀고, 그 로스로 Δ 만 별도의 Adam(MemoryAdam) 으로 갱신한다.  메인 파라미터는 기록 중 고정된다.
-  플레이하면서 순서대로 갱신하므로 Δ 가 RNN 의 은닉 상태처럼 동작한다.
+* 기록(write, update_memory): 모델(게임 모델은 전체 또는 앞쪽 레이어, 라우팅 전문가 포함)을 순전파해 예측 과제
+  (게임 모델: 다음 화면 + 다음 행동) 를 풀고, 그 로스의 기울기를 Δ 로만 계산해 별도의 Adam(MemoryAdam) 으로
+  갱신한다.  메인 파라미터는 기록 중 고정된다.  플레이하면서 순서대로 갱신하므로 Δ 가 RNN 의 은닉 상태처럼 동작한다.
 * 읽기(read): 메인 모델의 forward 에서 기억은 W0 + Δ.detach() 로 쓰인다.  Δ 로는 기울기가 흐르지 않고
   (프리즈), W0 에는 1차 근사(FOMAML) 기울기가 흘러 "좋은 기본값" 이 학습된다.
 """
@@ -141,28 +140,25 @@ class MemoryAdam:
                 d.copy_(torch.where(keep, d_new, d))
 
 
-def write_memory(blocks, state: MemoryState, x: torch.Tensor, loss_fn, optimizer: MemoryAdam,
-                 scaler: "MemoryGradScaler | None", steps: int = 1, active: torch.Tensor | None = None) -> torch.Tensor:
-    """기억 기록 루틴.
+def update_memory(state: MemoryState, loss_fn, optimizer: MemoryAdam, scaler: "MemoryGradScaler | None",
+                  steps: int = 1, active: torch.Tensor | None = None) -> torch.Tensor:
+    """기억 기록 루틴 (일반형).
 
-    x: (B, T, D) 1번 레이어 어텐션을 거친 입력 (메인 파라미터와 분리됨).
-    작은 기억 모델 = [RMSNorm_l → 기억_l → 잔차] x L 를 통과시킨 h 에 대해 loss_fn(h) -> (B,) 행별 로스를 구하고,
-    Δ 만 기억 전용 Adam 으로 갱신한다.  메인 파라미터(정규화·출력층 포함)는 모두 고정.
-    fp16 autocast 이면 scaler 로 동적 로스 스케일링을 하고, 넘침이 생기면 그 갱신을 건너뛴다.
-    반환: 마지막 갱신 직전의 행별 로스 (B,).
+    loss_fn(deltas) -> (B,) 행별 로스.  deltas 는 state 와 같은 구조(레이어별 {w1, w3, w2})의, 기울기를 받는 Δ 이다.
+    loss_fn 안에서 어떤 순전파를 하든 기울기는 이 Δ 로만 계산되고(torch.autograd.grad), 메인 파라미터는 그대로다.
+    Δ 는 기억 전용 Adam 으로 갱신한다.  fp16 autocast 이면 scaler 로 동적 로스 스케일링을 하고,
+    넘침이 생기면 그 갱신을 건너뛴다.  반환: 마지막 갱신 직전의 행별 로스 (B,).
     """
     per_sample = None
+    n_layers = len(state.deltas)
     for _ in range(steps):
         leaves = [t.detach().requires_grad_(True) for t in state.tensors()]
         it = iter(leaves)
-        deltas = [{k: next(it) for k in MEMORY_KEYS} for _ in blocks]
+        deltas = [{k: next(it) for k in MEMORY_KEYS} for _ in range(n_layers)]
         with torch.enable_grad():
-            h = x
-            for block, d in zip(blocks, deltas):
-                h = h + block.ffn.memory(block.ffn_norm(h, detach_weight=True), d, detach_base=True).to(h.dtype)
-            per_sample = loss_fn(h)
+            per_sample = loss_fn(deltas)
             # 합의 기울기 = 행별 로스의 기울기 (각 Δ 는 자기 행에만 영향)
-            total = per_sample.sum()
+            total = per_sample.float().sum()
             if scaler is not None:
                 total = total * scaler.scale
             grads = torch.autograd.grad(total, leaves)
@@ -173,7 +169,7 @@ def write_memory(blocks, state: MemoryState, x: torch.Tensor, loss_fn, optimizer
             if not finite:
                 continue  # 넘침(overflow): 이번 갱신은 건너뛰고 더 작은 scale 로 다음 스텝
         optimizer.step(state, list(grads), active)
-    per_sample = per_sample.detach()
+    per_sample = per_sample.detach().float()
     state.write_losses.append(per_sample.mean().item())
     return per_sample
 

@@ -1,31 +1,37 @@
-"""세션: 게임 + 규칙 변형 + 화면 신호(검정/흰색/반투명) 상태 기계, 그리고 여러 환경을 묶은 VecEnv.
+"""세션: 게임 + 규칙 변형 + 화면 신호(검정/흰색) 상태 기계, 그리고 여러 환경을 묶은 VecEnv.
 
 한 세션의 흐름
 --------------
   검은 화면(black_frames) ─ 새 게임·새 규칙 시작, 기억은 기본값으로 초기화
-  → 반투명(알파 0.5) 연습 구간 (최대 practice_frames = 150)
-        교과서 플레이(demo): 미리 코딩된 플레이를 보여준다. 모델의 방향키는 무시.
-        테스트 플레이(test): 모델이 직접 조작한다.
-        변경 키 = 교과서 ↔ 테스트 전환 (몇 번이든).  결정 키 = 실전으로 스킵.  실패하면 흰 화면 후 재시작.
-  → 실전(알파 1.0, 최대 real_frames = 600)
-        득점·사과·코인 → point_reward, 퐁 받아치기 → hit_reward.  초반(early)에는 목표에 가까워질 때 근접 보상.
-        클리어 → 보상 + 다음 세션(검은 화면).  실패 → 흰 화면 후 재시작 (시간은 계속 흐름).
-        제한 시간 초과 → 실패로 기록하고 다음 세션.  실전 프레임마다 step_penalty (실패 패널티는 없음).
-  클리어 시간 = 연습 프레임 + 실전 프레임.  클리어 보상은 빠를수록 크다:
-        clear_reward × (1 + speed_bonus × (1 − 시간 / 최대 시간))
-        단 초반(early)에는 연습 프레임을 시간·최대 시간에서 뺀다 (스킵만 배우고 연습을 못 배우는 것 방지).
+  → 연습 구간 (practice_frames = 40 프레임 고정, 스킵 없음)
+        교과서 플레이: 미리 코딩된 플레이를 보여준다.  모델의 키는 무시되고, 교과서가 누른 키가 '실행된 키'로 기록된다
+        (모델은 관측 기록에서 교과서가 누른 키를 함께 본다).  모델 입력의 연습 토큰이 켜진다.
+        실패하면 흰 화면 후 재시작, 클리어하면 게임만 다시 시작.
+  → 실전 (최대 real_frames = 600 프레임)
+        득점·사과·코인 → point_reward, 퐁 받아치기 → hit_reward.  실전 프레임마다 step_penalty.
+        클리어 → 보상 + 다음 세션(검은 화면).  실패 → fail_penalty + 흰 화면 후 재시작 (시간은 계속 흐름).
+        제한 시간 초과 → 실패로 기록하고 다음 세션.
+        초반(early, 커리큘럼 앞 단계): 목표 근접 보상 = approach_reward × (이전 거리 − 지금 거리) 를 매 프레임
+        (가까워지면 +, 멀어지면 −).  죽고 다시 시작해 목표에서 멀어진 것도 '멀어짐'으로 친다 (approach_respawn).
+  클리어 시간 = 실전 프레임 수 (연습은 포함하지 않음).  클리어 보상은 빠를수록 크다:
+        clear_reward × (1 + speed_bonus × (1 − 실전 프레임 / real_frames))
 
-관측: (4, 64, 64) float32 RGBA, [0, 1].
-행동(모델 키): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정, 6 변경.
+키 반복(action_repeat): 모델은 action_repeat(=2) 프레임마다 한 번 키를 고르고, 그 키를 그 프레임 동안 누른다
+(보상은 합산, 관측은 마지막 프레임).  세션·구간이 바뀌거나, 연습 중 교과서의 키가 바뀌면 반복을 일찍 끊는다.
+시간·제한·보상 계산은 모두 게임 프레임 단위.
+
+관측: (3, 64, 64) float32 RGB, [0, 1].
+행동(모델 키): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정.
 """
 from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
-from .base import CHANGE, CLEAR, DECIDE, FAIL, HIT, KEY_VEC, N_ROLES, NOOP, POINT, SCREEN, VEC_KEY
+from .base import CLEAR, DECIDE, FAIL, HIT, KEY_VEC, N_ROLES, NOOP, POINT, SCREEN, VEC_KEY
 from .dodge import Dodge
 from .pong import Pong
 from .snake import Snake
@@ -47,10 +53,9 @@ class EnvConfig:
     games: tuple[str, ...] = ("pong", "snake", "dodge")
     black_frames: int = 2
     white_frames: int = 2
-    practice_frames: int = 150     # 반투명 연습 구간 최대 길이
-    real_frames: int = 600         # 실전 제한 시간
-    demo_prob: float = 0.5         # 연습이 교과서 플레이로 시작할 확률 (나머지는 테스트 플레이, 변경 키로 전환)
-    practice_alpha: float = 0.5
+    practice_frames: int = 40      # 연습(교과서 플레이 보기) 구간 길이 (고정)
+    real_frames: int = 600         # 실전 제한 시간 (게임 프레임)
+    action_repeat: int = 2         # 모델이 고른 키를 몇 프레임 동안 누를지
     # 규칙 변형: 각 항목이 켜져 있으면 세션마다 rule_prob 확률로 적용
     rule_input_flip: bool = True   # 화면 상하/좌우 반전
     rule_output_flip: bool = True  # 키 반전 (상하/좌우)
@@ -61,7 +66,7 @@ class EnvConfig:
     rule_prob: float = 0.5
     # 클리어 조건 단계 0~4 (퐁 1·2·3·3·3점, 사과·코인 1·2·3·4·5개, 4 = 원래 조건). 학습 중엔 커리큘럼이 바꾼다.
     goal_level: int = 4
-    # 초반 학습용 (커리큘럼 앞 단계에서 켠다): 목표 근접 보상 + 연습 프레임을 시간에서 제외
+    # 초반 학습용 (커리큘럼 앞 단계에서 켠다): 목표 근접 보상
     early: bool = False
     # 보상 (실전에서만)
     step_penalty: float = -0.001   # 실전 프레임마다 (600 프레임 전부면 -0.6): 빨리 끝내도록 압박
@@ -69,8 +74,20 @@ class EnvConfig:
     hit_reward: float = 0.2        # 퐁: 공을 내 패들로 받아침 (다른 중간 목표보다 작게)
     clear_reward: float = 1.0
     speed_bonus: float = 1.0       # 즉시 클리어하면 clear_reward × (1 + speed_bonus)
-    fail_penalty: float = 0.0
-    approach_reward: float = 0.1   # early 일 때: 목표까지 최단 거리를 1 칸 갱신할 때마다
+    fail_penalty: float = -0.2     # 실전에서 실패해 게임이 다시 시작될 때
+    approach_reward: float = 0.1   # early 일 때: 목표에 1 칸 가까워질 때마다 +, 멀어질 때마다 −
+    approach_respawn: bool = True  # 죽고 다시 시작해 목표에서 멀어진 것도 − (죽었다 살아나며 근접 보상을 버는 것 방지)
+
+
+class StepResult(NamedTuple):
+    obs: np.ndarray
+    reward: np.ndarray
+    executed: np.ndarray
+    new_session: np.ndarray
+    records: list
+    kind: np.ndarray
+    practice: np.ndarray
+    frames: np.ndarray
 
 
 @dataclass
@@ -129,11 +146,12 @@ class SessionEnv:
     def __init__(self, cfg: EnvConfig, seed: int):
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
-        self._black = np.zeros((4, SCREEN, SCREEN), np.float32)
-        self._black[3] = 1.0
-        self._white = np.ones((4, SCREEN, SCREEN), np.float32)
+        self._black = np.zeros((3, SCREEN, SCREEN), np.float32)
+        self._white = np.ones((3, SCREEN, SCREEN), np.float32)
         self.game = None
         self.rules = Rules()
+        self.kind = 0          # 마지막 step 의 종류: 0 키 무시(검정·흰 화면), 1 교과서(연습), 2 모델 조작(실전)
+        self.frames_done = 0   # 마지막 step 에서 진행한 게임 프레임 수
         self._begin_black()
 
     # ------------------------------------------------------------------ 상태 전환
@@ -145,37 +163,35 @@ class SessionEnv:
         cls = GAMES[name]
         self.rules = sample_rules(self.rng, self.cfg, cls)
         self.game = cls(self.rng, self.rules.features, self.cfg.goal_level)
-        self.mode = "demo" if self.rng.random() < self.cfg.demo_prob else "test"
-        self.start_mode = self.mode
-        self.practice_t = self.real_t = self.fails = self.changes = 0
-        self.demo_t = 0
-        self.best: dict = {}  # 근접 보상: 목표 식별자 → 이 세션에서의 최단 거리 (죽어도 유지)
-        self.skipped = False
+        self.practice_t = self.real_t = self.fails = 0
+        self.prev = None  # 근접 보상: (목표 식별자, 직전 거리)
         self.phase = "practice" if self.cfg.practice_frames > 0 else "real"
+        if self.phase == "real":
+            self._begin_real()
 
     def _begin_white(self, then: str) -> None:
         self.phase, self.left, self.after_white = "white", self.cfg.white_frames, then
 
     def _begin_real(self) -> None:
         self.phase = "real"
+        self.prev = None
         self.game.reset()
 
+    @property
+    def in_practice(self) -> bool:
+        """지금 관측이 연습 구간인지 (연습 중 실패 후 흰 화면 포함).  모델 입력의 연습 토큰."""
+        return self.phase == "practice" or (self.phase == "white" and self.after_white == "practice")
+
     def _record(self, cleared: bool) -> dict:
-        total = self.practice_t + self.real_t
-        return {"game": self.game.name, "cleared": cleared, "clear_time": total if cleared else None,
-                "real_time": self.real_t if cleared else None,
-                "real_frames": self.real_t, "practice_frames": self.practice_t, "practice_mode": self.start_mode,
-                "demo_frames": self.demo_t, "mode_changes": self.changes,
-                "skipped": self.skipped, "fails": self.fails, "rules": self.rules.describe(),
+        return {"game": self.game.name, "cleared": cleared, "clear_time": self.real_t if cleared else None,
+                "real_frames": self.real_t, "practice_frames": self.practice_t,
+                "fails": self.fails, "rules": self.rules.describe(),
                 "goal_level": self.cfg.goal_level, "rule_prob": self.cfg.rule_prob, "early": self.cfg.early}
 
     def clear_bonus(self) -> float:
-        """빠를수록 큰 클리어 보상 (연습 프레임도 시간에 포함, 단 early 에서는 제외)."""
+        """빠를수록 큰 클리어 보상 (실전 프레임 기준)."""
         cfg = self.cfg
-        if cfg.early:
-            frac = self.real_t / max(1, cfg.real_frames)
-        else:
-            frac = (self.practice_t + self.real_t) / max(1, cfg.practice_frames + cfg.real_frames)
+        frac = self.real_t / max(1, cfg.real_frames)
         return cfg.clear_reward * (1.0 + cfg.speed_bonus * max(0.0, 1.0 - frac))
 
     # ------------------------------------------------------------------ 키 변환
@@ -205,61 +221,84 @@ class SessionEnv:
             rgb = rgb[:, ::-1]
         if self.rules.in_rot90:
             rgb = np.rot90(rgb, self.rules.in_rot90)
-        alpha = self.cfg.practice_alpha if self.phase == "practice" else 1.0
-        out = np.empty((4, SCREEN, SCREEN), np.float32)
-        out[:3] = rgb.transpose(2, 0, 1)
-        out[3] = alpha
-        return out
+        return np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
 
     # ------------------------------------------------------------------ 진행
+    def _signature(self):
+        return self.phase, getattr(self, "after_white", None) if self.phase == "white" else None
+
     def step(self, key: int):
-        """반환: (관측, 보상, 실제로 실행된 키, 새 세션 시작 여부, 세션 기록 또는 None)"""
+        """모델 키 하나로 최대 action_repeat 프레임 진행한다.
+        반환: (관측, 보상 합, 실제로 실행된 키, 새 세션 시작 여부, 세션 기록 또는 None).
+        self.kind (0 키 무시 / 1 교과서 / 2 실전 조작) 와 self.frames_done 은 첫 프레임 기준."""
+        key = int(key)
+        total, executed, record = 0.0, key, None
+        sig = self._signature()
+        self.frames_done = 0
+        for i in range(max(1, self.cfg.action_repeat)):
+            demo_move = None
+            if i > 0:
+                if self._signature() != sig:
+                    break
+                if self.phase == "practice":
+                    demo_move = self.game.demo_action()
+                    if self.key_for(demo_move) != executed:  # 교과서가 다른 키를 누름 → 반복을 끊는다
+                        break
+            r, exe, kind, record = self._frame(key, demo_move, first=i == 0)
+            if i == 0:
+                executed, self.kind = exe, kind
+            total += r
+            self.frames_done += 1
+            if record is not None:
+                break
+        new_session = record is not None
+        if new_session:
+            self._begin_black()
+        return self.render(), total, executed, new_session, record
+
+    def _frame(self, key: int, demo_move=None, first: bool = True):
+        """게임 한 프레임.  반환: (보상, 실행된 키, 종류, 세션 기록 또는 None)."""
         cfg = self.cfg
-        reward, executed, new_session, record = 0.0, int(key), False, None
+        reward, executed, kind, record = 0.0, key, 0, None
         if self.phase == "black":
             self.left -= 1
             if self.left <= 0:
                 self._begin_session()
         elif self.phase == "white":
             self.left -= 1
-            if self.after_white == "real":
+            real = self.after_white == "real"
+            if real:
                 self.real_t += 1
                 reward += cfg.step_penalty  # 실전 중 실패 후 흰 화면도 실전 시간
             if self.left <= 0:
                 self.phase = self.after_white
                 self.game.reset()
-            if self.after_white == "real" and self.real_t >= cfg.real_frames:
+                if real:
+                    reward += self._respawn_shaping()
+            if real and self.real_t >= cfg.real_frames:
                 record = self._record(False)
         elif self.phase == "practice":
+            kind = 1
             self.practice_t += 1
-            if key == DECIDE:
-                self.skipped = True
+            move = demo_move if demo_move is not None or not first else self.game.demo_action()
+            executed = self.key_for(move)
+            event = self.game.step(move, False)
+            if event == FAIL:
+                self._begin_white("practice")
+            elif event == CLEAR:
+                self.game.reset()
+            if self.phase == "practice" and self.practice_t >= cfg.practice_frames:
                 self._begin_real()
-            elif key == CHANGE:
-                self.mode = "test" if self.mode == "demo" else "demo"
-                self.changes += 1
-                if self.practice_t >= cfg.practice_frames:
-                    self._begin_real()
-            else:
-                self.demo_t += self.mode == "demo"
-                if self.mode == "demo":
-                    move = self.game.demo_action()
-                    executed = self.key_for(move)
-                else:
-                    move = self.canonical_move(key)
-                event = self.game.step(move, False)
-                if event == FAIL:
-                    self._begin_white("practice")
-                elif event == CLEAR:
-                    self.game.reset()
-                if self.phase == "practice" and self.practice_t >= cfg.practice_frames:
-                    self._begin_real()
         else:  # real
+            kind = 2
             self.real_t += 1
             reward += cfg.step_penalty
             event = self.game.step(self.canonical_move(key), key == DECIDE)
-            if cfg.early and cfg.approach_reward and event is None:
-                reward += self._approach()
+            if cfg.early and cfg.approach_reward:
+                if event is None:
+                    reward += self._approach()
+                elif event != FAIL:
+                    self.prev = None  # 목표 달성 → 새 목표 (새 목표까지의 거리로는 벌점 없음)
             if event == CLEAR:
                 reward += self.clear_bonus()
                 record = self._record(True)
@@ -273,24 +312,31 @@ class SessionEnv:
                 self._begin_white("real")
             if record is None and self.real_t >= cfg.real_frames:
                 record = self._record(False)
-        if record is not None:
-            self._begin_black()
-            new_session = True
-        return self.render(), reward, executed, new_session, record
-
+        return reward, executed, kind, record
 
     def _approach(self) -> float:
-        """목표까지의 최단 거리가 이 세션 최고 기록을 갱신할 때만 양의 보상.
-        멀어져도 벌점이 없고, 왕복하거나 죽었다 살아나도 같은 목표로는 다시 보상을 받을 수 없다."""
+        """같은 목표에 대해 직전 프레임보다 가까워지면 +, 멀어지면 − (approach_reward × 거리 변화)."""
+        tgt = self.game.shaping_target()
+        if tgt is None:
+            self.prev = None
+            return 0.0
+        key, d = tgt
+        r = self.cfg.approach_reward * (self.prev[1] - d) if self.prev is not None and self.prev[0] == key else 0.0
+        self.prev = (key, d)
+        return r
+
+    def _respawn_shaping(self) -> float:
+        """실패 후 재시작: 죽기 직전 거리 → 재시작 후 거리 변화도 근접 보상으로 친다 (보통 멀어지므로 −).
+        이렇게 하면 '다가갔다 죽기' 를 반복해도 근접 보상의 합이 0 근처가 되어 이득이 없다."""
+        cfg = self.cfg
+        prev, self.prev = self.prev, None
+        if not (cfg.early and cfg.approach_reward and cfg.approach_respawn) or prev is None:
+            return 0.0
         tgt = self.game.shaping_target()
         if tgt is None:
             return 0.0
-        key, d = tgt
-        best = self.best.get(key)
-        self.best[key] = d if best is None else min(best, d)
-        if best is None or d >= best:
-            return 0.0
-        return self.cfg.approach_reward * (best - d)
+        self.prev = tgt
+        return cfg.approach_reward * (prev[1] - tgt[1])
 
 
 class VecEnv:
@@ -309,11 +355,18 @@ class VecEnv:
         return np.stack([e.render() for e in self.envs])
 
     def step(self, keys):
-        obs, rew, exe, new, records = [], [], [], [], []
+        """반환: 관측 (N, 3, 64, 64), 보상 (N,), 실행된 키 (N,), 새 세션 여부 (N,), 세션 기록 목록,
+        종류 (N,) 0 키 무시 / 1 교과서 / 2 실전 조작, 새 관측이 연습 구간인지 (N,), 진행한 게임 프레임 수 (N,)."""
+        obs, rew, exe, new, records, kind, prac, nf = [], [], [], [], [], [], [], []
         for e, k in zip(self.envs, keys):
             o, r, x, ns, rec = e.step(int(k))
             obs.append(o), rew.append(r), exe.append(x), new.append(ns)
+            kind.append(e.kind), prac.append(e.in_practice), nf.append(e.frames_done)
             if rec is not None:
                 records.append(rec)
-        return (np.stack(obs), np.asarray(rew, np.float32), np.asarray(exe, np.int64),
-                np.asarray(new, bool), records)
+        return StepResult(np.stack(obs), np.asarray(rew, np.float32), np.asarray(exe, np.int64),
+                          np.asarray(new, bool), records, np.asarray(kind, np.int64), np.asarray(prac, bool),
+                          np.asarray(nf, np.int64))
+
+    def practice(self) -> np.ndarray:
+        return np.asarray([e.in_practice for e in self.envs], bool)

@@ -4,7 +4,7 @@
 * 화면 위(또는 아래, 변형 hud_bottom) HUD_ROWS 칸은 개수 표시줄이다.  3x5 픽셀 숫자 글꼴로 점수·목표를 그린다.
   게임판은 나머지 행 [y0, y1) 이다.
 * 게임은 "정준(canonical)" 좌표에서만 동작한다.  화면 반전·회전, 키 반전·축 교환, 색은 세션(session.py)이 씌운다.
-* 행동(모델 출력 키, 한 프레임에 하나): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정, 6 변경.
+* 행동(모델 출력 키, 한 번에 하나): 0 없음, 1 상, 2 하, 3 좌, 4 우, 5 결정.
 """
 from __future__ import annotations
 
@@ -20,9 +20,9 @@ BG, PLAYER, HAZARD, GOAL, WALL, TEXT = range(6)
 N_ROLES = 6
 
 # 행동 키
-NOOP, UP, DOWN, LEFT, RIGHT, DECIDE, CHANGE = range(7)
-N_ACTIONS = 7
-KEY_NAMES = ["없음", "상", "하", "좌", "우", "결정", "변경"]
+NOOP, UP, DOWN, LEFT, RIGHT, DECIDE = range(6)
+N_ACTIONS = 6
+KEY_NAMES = ["없음", "상", "하", "좌", "우", "결정"]
 # 방향 키 → (dy, dx)
 KEY_VEC = {UP: (-1, 0), DOWN: (1, 0), LEFT: (0, -1), RIGHT: (0, 1)}
 VEC_KEY = {v: k for k, v in KEY_VEC.items()}
@@ -106,7 +106,7 @@ class Game:
         return None
 
     def demo_action(self) -> tuple[int, int] | None:
-        """교과서(미리 코딩된) 플레이의 이동. 결정 키는 쓰지 않는다 (반투명 구간에서 결정 키 = 스킵)."""
+        """교과서(미리 코딩된) 플레이의 이동 (연습 구간에서 보여준다). 결정 키는 쓰지 않는다."""
         raise NotImplementedError
 
 

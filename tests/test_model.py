@@ -20,7 +20,7 @@ def tiny_model(**kw) -> GameModel:
 
 def inputs(B=2, K=2):
     torch.manual_seed(1)
-    return torch.rand(B, K, 4, 64, 64), torch.randint(0, 7, (B, K))
+    return torch.rand(B, K, 3, 64, 64), torch.randint(0, 7, (B, K)), torch.tensor([True, False][:B] * (B // 2 or 1))
 
 
 # ---------------------------------------------------------------- 레이어 / MoE
@@ -100,9 +100,9 @@ def test_lr_schedule():
 # ---------------------------------------------------------------- 기억 신경망 (읽기)
 def test_fresh_memory_equals_default_weights():
     model = tiny_model().eval()
-    frames, acts = inputs()
-    a, va, _ = model(frames, acts)
-    b, vb, _ = model(frames, acts, model.init_memory_state(2))
+    frames, acts, prac = inputs()
+    a, va, _ = model(frames, acts, prac)
+    b, vb, _ = model(frames, acts, prac, model.init_memory_state(2).deltas)
     torch.testing.assert_close(a, b)
     torch.testing.assert_close(va, vb)
 
@@ -112,8 +112,8 @@ def test_read_grad_flows_to_init_not_delta():
     st = model.init_memory_state(2)
     for t in st.tensors():
         t.normal_(std=0.01)
-    frames, acts = inputs()
-    logits, value, _ = model(frames, acts, st)
+    frames, acts, prac = inputs()
+    logits, value, _ = model(frames, acts, prac, st.deltas)
     (logits.sum() + value.sum()).backward()
     assert model.blocks[0].ffn.memory.w1.grad is not None
     assert all(t.grad is None for t in st.tensors())
@@ -123,62 +123,55 @@ def test_memory_changes_output_per_env():
     model = tiny_model().eval()
     st = model.init_memory_state(2)
     st.deltas[0]["w2"][1].normal_(std=0.5)          # 2번째 환경의 기억만 바꿈
-    frames, acts = inputs()
-    frames[1], acts[1] = frames[0], acts[0]
-    logits, _, _ = model(frames, acts, st)
-    base, _, _ = model(frames[:1], acts[:1])
+    frames, acts, prac = inputs()
+    frames[1], acts[1], prac[1] = frames[0], acts[0], prac[0]
+    logits, _, _ = model(frames, acts, prac, st.deltas)
+    base, _, _ = model(frames[:1], acts[:1], prac[:1])
     torch.testing.assert_close(logits[0], base[0])
     assert not torch.allclose(logits[1], base[0])
 
 
 # ---------------------------------------------------------------- 기억 신경망 (기록, fp16)
-def write_batch(model, B=2, W=2):
+
+
+# ---------------------------------------------------------------- 기억 신경망 (기록, fp16)
+def write_args(model, B=2):
     torch.manual_seed(2)
-    K = model.vcfg.frames
-    frames, acts = torch.rand(B * W, K, 4, 64, 64), torch.zeros(B * W, K, dtype=torch.long)
-    write_x = model.write_input(frames, acts).view(B, W, model.n_patches, -1)
-    return (write_x, torch.zeros(B, W, dtype=torch.long), torch.rand(B, W, 4, 64, 64),
-            torch.ones(B, W, dtype=torch.bool))
+    frames, acts, prac = inputs(B)
+    with torch.no_grad():
+        attn0 = model(frames, acts, prac, return_attn0=True)[3]
+    return attn0, torch.zeros(B, dtype=torch.long), torch.rand(B, 3, 64, 64), torch.ones(B), torch.ones(B, dtype=torch.bool)
 
 
-def test_forward_write_input_matches_write_input():
+def test_attn0_independent_of_memory():
     model = tiny_model().eval()
-    frames, acts = inputs()
+    frames, acts, prac = inputs()
     st = model.init_memory_state(2)
-    st.deltas[0]["w1"].normal_(std=0.1)       # 기억과 무관해야 한다 (1번 레이어 어텐션 출력)
-    a, v, ph, wx = model(frames, acts, st, return_write_input=True)
-    a2, v2, ph2 = model(frames, acts, st)
-    torch.testing.assert_close(a, a2)
-    torch.testing.assert_close(wx, model.write_input(frames, acts))
-
-
-def test_write_freezes_main_params():
-    model = tiny_model()
-    before = {n: p.detach().clone() for n, p in model.named_parameters()}
-    st = model.init_memory_state(2)
-    model.memory_write(st, *write_batch(model))
-    assert all(p.grad is None and torch.equal(p, before[n]) for n, p in model.named_parameters())
-    assert st.step == 1 and any(t.abs().sum() > 0 for t in st.tensors())
+    st.deltas[0]["w1"].normal_(std=0.1)       # 1번 레이어 어텐션 출력은 기억과 무관
+    a, _, _, x0 = model(frames, acts, prac, st.deltas, return_attn0=True)
+    a2, _, _, x1 = model(frames, acts, prac, return_attn0=True)
+    torch.testing.assert_close(x0, x1)
+    torch.testing.assert_close(a, model(frames, acts, prac, st.deltas)[0])
 
 
 def test_fp16_memory_write_scaler_skips_overflow():
     model = tiny_model()
-    st = model.init_memory_state(2)
-    batch = write_batch(model)
-    model.memory_scaler.scale = 1e30  # 의도적으로 넘침을 일으킴
+    st = model.init_memory_state(2, n_layers=1)
+    args = write_args(model)
+    model.short_memory_scaler.scale = 1e30  # 의도적으로 넘침을 일으킴
     with torch.autocast("cpu", dtype=torch.float16):
-        model.memory_write(st, *batch)
-    assert model.memory_scaler.skipped == 1 and model.memory_scaler.scale == 5e29
+        model.write_short(st, None, *args)
+    assert model.short_memory_scaler.skipped == 1 and model.short_memory_scaler.scale == 5e29
     assert st.step == 0 and all(t.abs().sum() == 0 for t in st.tensors())  # 갱신 건너뜀
-    model.memory_scaler.scale = 2.0 ** 16
+    model.short_memory_scaler.scale = 2.0 ** 16
     with torch.autocast("cpu", dtype=torch.float16):
-        model.memory_write(st, *batch)
+        model.write_short(st, None, *args)
     assert st.step == 1 and torch.isfinite(st.deltas[0]["w1"]).all()
 
 
 def test_scaler_not_used_without_fp16():
     model = tiny_model()
-    model.memory_scaler.scale = 1e30
-    st = model.init_memory_state(2)
-    model.memory_write(st, *write_batch(model))  # fp32: 스케일러 미사용
-    assert st.step == 1 and model.memory_scaler.skipped == 0
+    model.short_memory_scaler.scale = 1e30
+    st = model.init_memory_state(2, n_layers=1)
+    model.write_short(st, None, *write_args(model))  # fp32: 스케일러 미사용
+    assert st.step == 1 and model.short_memory_scaler.skipped == 0

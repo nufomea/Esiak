@@ -16,8 +16,15 @@ from .model import VisionConfig
 class RLTrainConfig:
     out_dir: str = "checkpoints/rl/memory"
     n_envs: int = 32
-    rollout_len: int = 64           # PPO 롤아웃 길이 (환경마다). 한 업데이트 = n_envs × rollout_len 프레임
-    memory_write_every: int = 8     # 기억 기록 주기 (프레임). 이만큼 모인 전이를 한 번에 기록
+    rollout_len: int = 64           # PPO 롤아웃 길이 (환경마다, 모델 결정 단위). 한 업데이트 = n_envs × rollout_len 결정
+                                    #   (키 반복 2 프레임이면 약 2 배의 게임 프레임)
+    # 기억 신경망: 단기 기억(앞쪽 memory_short_layers 개 레이어)은 결정마다 바로 기록, 장기 기억(모든 레이어)은
+    # memory_long_every 결정(키 반복 2 면 16 프레임)마다 모은 전이로 기록.  둘 다 세션마다 초기화.
+    memory_short_layers: int = 1
+    memory_long_every: int = 8
+    memory_frame_coef: float = 1.0       # 기록 로스: 다음 프레임 MSE 가중치
+    memory_action_practice: float = 1.0  # 기록 로스: 다음 행동(교과서 키) CE 가중치 (연습)
+    memory_action_real: float = 0.1      # 기록 로스: 다음 행동(실행한 키) CE 가중치 (실전)
     total_updates: int = 20_000
     warmup_updates: int = 20
     min_lr_ratio: float = 0.1
@@ -31,6 +38,7 @@ class RLTrainConfig:
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     aux_coef: float = 1.0           # 다음 프레임 예측 보조 로스
+    bc_coef: float = 0.0            # (선택) 연습 구간 교과서 키 모방 로스 (메인 파라미터, 0 이면 끔)
     # 옵티마이저: Muon (블록 2D 행렬) + AdamW (1D, 임베딩, 헤드, 라우터)
     muon_lr: float = 0.005
     muon_momentum: float = 0.95

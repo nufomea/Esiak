@@ -2,14 +2,15 @@
 
 한 업데이트
 -----------
-롤아웃 (그래프 없음): for t in rollout_len
+롤아웃 (그래프 없음): for t in rollout_len (모델 결정 단위, 키는 action_repeat 프레임 동안 유지)
     정책 순전파 → 행동 샘플 → 환경 진행 (관측·행동·로그확률·가치·보상 저장)
-    memory_write_every 프레임마다: 모은 전이로 기억 기록 (메인 파라미터 고정, 기억 전용 Adam)
-    세션이 바뀐 환경은 기억을 기본값으로 초기화
-    기억이 바뀔 때마다 그 상태를 스냅숏으로 저장 → 학습 때 각 프레임이 실제로 쓴 기억을 그대로 복원
+    단기 기억 기록 (매 결정, 앞쪽 레이어만) / memory_long_every 결정마다 장기 기억 기록 (모델 전체)
+      (메인 파라미터 고정, 기억 전용 Adam, 로스 = 다음 프레임 + 다음 행동)
+    세션이 바뀐 환경은 단기·장기 기억을 기본값으로 초기화
+    결정마다 단기 기억, 장기 기억이 바뀔 때마다 그 상태를 저장 → 학습 때 각 결정이 실제로 쓴 기억을 그대로 복원
 보상 스케일 정규화 (할인 리턴의 이동 표준편차로 나눔) → GAE (세션이 이어지는 연속 과제로 취급)
-ppo_epochs 번 × ppo_minibatches 개 미니배치: 클리핑 정책 로스 + 가치 + 엔트로피 + 다음 프레임 예측 로스
-    → 메인 파라미터 갱신 (Muon + AdamW)
+ppo_epochs 번 × ppo_minibatches 개 미니배치: 클리핑 정책 로스 + 엔트로피 (모델이 조작한 실전 결정만)
+    + 가치 + 다음 프레임 예측 로스 [+ 연습 교과서 키 모방 (bc_coef)] → 메인 파라미터 갱신 (Muon + AdamW)
 
 같은 Runner 를 '평가'(메인 파라미터 고정, 기억만 갱신)와 플레이 영상에도 쓴다.
 """
@@ -30,7 +31,10 @@ from ..games.session import VecEnv
 from ..optim import build_optimizer, lr_scale
 from ..utils import ensure_dir
 from .config import RLConfig
-from .model import UNKNOWN_ACTION, GameModel
+from .model import UNKNOWN_ACTION, GameModel, combine_deltas
+from .plot import plot_curves
+
+CKPT_FORMAT = 2  # RGB 입력·연습 토큰·단기/장기 기억 (이전 형식 체크포인트는 이어서 학습하지 않는다)
 
 
 def resolve_device(name: str) -> str:
@@ -82,10 +86,7 @@ class SessionMetrics:
         out["clear_rate"] = float(np.mean([r["cleared"] for r in records]))
         times = [r["clear_time"] for r in records if r["cleared"]]
         out["clear_time"] = float(np.mean(times)) if times else float("nan")
-        out["practice_frames"] = float(np.mean([r["practice_frames"] for r in records]))
-        out["skip_rate"] = float(np.mean([r["skipped"] for r in records]))
-        out["demo_frames"] = float(np.mean([r.get("demo_frames", 0) for r in records]))
-        out["mode_changes"] = float(np.mean([r.get("mode_changes", 0) for r in records]))
+        out["fails"] = float(np.mean([r["fails"] for r in records]))
         for g in sorted({r["game"] for r in records}):
             rs = [r for r in records if r["game"] == g]
             ts = [r["clear_time"] for r in rs if r["cleared"]]
@@ -146,87 +147,127 @@ def apply_stage(cfg: RLConfig, ck: dict, which: str) -> str:
 
 
 class Runner:
-    """환경 + 관측 기록(최근 K 프레임) + 기억 상태를 들고 진행한다."""
+    """환경 + 관측 기록(최근 K 프레임) + 기억 상태(단기·장기)를 들고 진행한다."""
 
     def __init__(self, model: GameModel, cfg: RLConfig, device: str, ctx, n_envs: int, seed: int,
                  memory_writes: bool = True):
         self.model, self.cfg, self.device, self.ctx = model, cfg, device, ctx
         self.env = VecEnv(n_envs, cfg.env, seed=seed)
         self.n = n_envs
+        tc = cfg.train
         K = cfg.vision.frames
         obs = torch.from_numpy(self.env.observe()).to(device)
-        self.frames = obs[:, None].repeat(1, K, 1, 1, 1)                  # (N, K, 4, 64, 64)
+        self.frames = obs[:, None].repeat(1, K, 1, 1, 1)                  # (N, K, 3, 64, 64)
         self.actions = torch.full((n_envs, K), UNKNOWN_ACTION, dtype=torch.long, device=device)
+        self.practice = torch.from_numpy(self.env.practice()).to(device)  # (N,) 지금 관측이 연습 구간인지
         self.use_memory = model.cfg.use_memory
         self.memory_writes = memory_writes and self.use_memory
-        self.memory = model.init_memory_state(n_envs, device) if self.use_memory else None
-        self._buf: list[tuple] = []           # 기억 기록용 전이 버퍼 (기록 입력, 실행된 행동, 다음 프레임)
+        self.n_layers = len(model.blocks)
+        if self.use_memory:
+            self.long = model.init_memory_state(n_envs, device)
+            self.short = model.init_memory_state(n_envs, device, n_layers=min(tc.memory_short_layers, self.n_layers))
+        else:
+            self.long = self.short = None
+        self.action_w = torch.tensor([0.0, tc.memory_action_practice, tc.memory_action_real], device=device)
+        self._buf: list[tuple] = []           # 장기 기록용 전이 버퍼
         self._valid_from = torch.zeros(n_envs, dtype=torch.long, device=device)  # 버퍼에서 현재 세션 시작 위치
-        self._write_x = None
-        self.frame_count = 0
-        self.write_losses: list[float] = []
-        self.mem_version = 0                  # 기억 기록마다 1 증가 (PPO 스냅숏용)
+        self._attn0 = None
+        self.short_used = None                # 마지막 act() 가 쓴 단기 Δ (복사본, PPO 재현용)
+        self.frame_count = 0                  # 결정 수 (환경마다)
+        self.game_frames = 0                  # 진행한 게임 프레임 수 (모든 환경 합)
+        self.short_losses: list[float] = []
+        self.long_losses: list[float] = []
+        self.mem_version = 0                  # 장기 기록마다 1 증가 (PPO 스냅숏용)
         self.reset_since = torch.zeros(n_envs, dtype=torch.bool, device=device)  # 마지막 스냅숏 이후 초기화된 행
         self.timing: dict[str, float] = defaultdict(float)
 
+    def deltas(self):
+        """지금 기억 Δ (레이어별 장기 + 단기).  기록을 하지 않으면 Δ 는 늘 0 이므로 None (기본값 W0)."""
+        if not self.memory_writes:
+            return None
+        return combine_deltas(self.long.deltas, self.short.deltas, self.n_layers)
+
     def act(self, grad: bool, greedy: bool = False):
         t = time.perf_counter()
+        if self.memory_writes:
+            self.short_used = [{k: v.clone() for k, v in layer.items()} for layer in self.short.deltas]
         with (nullcontext() if grad else torch.no_grad()), self.ctx:
-            out = self.model(self.frames, self.actions, self.memory, return_write_input=self.memory_writes)
+            out = self.model(self.frames, self.actions, self.practice, self.deltas(), return_attn0=self.memory_writes)
         logits, value, patch_h = out[:3]
-        self._write_x = out[3] if self.memory_writes else None
+        self._attn0 = out[3] if self.memory_writes else None
         dist = torch.distributions.Categorical(logits=logits)
         action = logits.argmax(-1) if greedy else dist.sample()
         self.timing["act"] += time.perf_counter() - t
         return action, dist, value, patch_h
 
-    def step_env(self, action: torch.Tensor):
-        """act() 직후에 호출한다 (그때 계산한 기억 기록 입력을 쓴다)."""
+    def step_env(self, action: torch.Tensor) -> SimpleNamespace:
+        """act() 직후에 호출한다 (그때 계산한 기억 기록 입력을 쓴다).
+        반환: reward, executed, obs, records, kind (0 키 무시 / 1 교과서 / 2 실전 조작), frames (진행한 게임 프레임)."""
         t = time.perf_counter()
-        obs, reward, executed, new_session, records = self.env.step(action.cpu().numpy())
+        res = self.env.step(action.cpu().numpy())
         self.timing["env"] += time.perf_counter() - t
-        obs = torch.from_numpy(obs).to(self.device)
-        executed_t = torch.from_numpy(executed).to(self.device)
-        new_t = torch.from_numpy(new_session).to(self.device)
+        dev = self.device
+        obs = torch.from_numpy(res.obs).to(dev)
+        executed = torch.from_numpy(res.executed).to(dev)
+        new = torch.from_numpy(res.new_session).to(dev)
+        kind = torch.from_numpy(res.kind).to(dev)
         if self.memory_writes:
-            self._buf.append((self._write_x, executed_t, obs))
+            t = time.perf_counter()
+            aw = self.action_w[kind]
+            tc = self.cfg.train
+            valid = ~new                                       # 세션이 바뀐 전이는 기록하지 않음
+            if bool(valid.any()):
+                with self.ctx:
+                    loss = self.model.write_short(self.short, self.long, self._attn0, executed, obs, aw, valid,
+                                                  tc.memory_frame_coef)
+                self.short_losses.append(float(loss[valid].mean()))
+            self._buf.append((self._attn0, executed, obs, aw, self.short_used))
+            self.timing["mem_short"] += time.perf_counter() - t
         # 관측 기록 갱신: 마지막 프레임의 행동을 채우고 한 칸 민다
         acts = self.actions.clone()
-        acts[:, -1] = executed_t
+        acts[:, -1] = executed
         self.actions = torch.cat([acts[:, 1:], torch.full_like(acts[:, :1], UNKNOWN_ACTION)], dim=1)
         self.frames = torch.cat([self.frames[:, 1:], obs[:, None]], dim=1)
+        self.practice = torch.from_numpy(res.practice).to(dev)
         self.frame_count += 1
-        if self.use_memory and bool(new_session.any()):
-            self.memory.reset_rows(new_t)                      # 새 세션 → 기억은 기본값
-            self.reset_since |= new_t
-            self._valid_from[new_t] = len(self._buf)           # 이전 세션의 전이는 기록하지 않음
-        if self.memory_writes and len(self._buf) >= self.cfg.train.memory_write_every:
+        self.game_frames += int(res.frames.sum())
+        if self.use_memory and bool(res.new_session.any()):
+            self.long.reset_rows(new)                          # 새 세션 → 기억은 기본값
+            self.short.reset_rows(new)
+            self.reset_since |= new
+            self._valid_from[new] = len(self._buf)             # 이전 세션의 전이는 장기 기록에 쓰지 않음
+        if self.memory_writes and len(self._buf) >= self.cfg.train.memory_long_every:
             self.flush_memory()
-        return torch.from_numpy(reward).to(self.device), executed_t, obs, records
+        return SimpleNamespace(reward=torch.from_numpy(res.reward).to(dev), executed=executed, obs=obs,
+                               records=res.records, kind=kind, frames=res.frames)
 
     def flush_memory(self) -> None:
+        """버퍼의 전이로 장기 기억을 기록한다 (모델 전체 가동)."""
         if not self._buf:
             return
         t = time.perf_counter()
-        write_x = torch.stack([b[0] for b in self._buf], 1)
+        attn0 = torch.stack([b[0] for b in self._buf], 1)
         executed = torch.stack([b[1] for b in self._buf], 1)
         nxt = torch.stack([b[2] for b in self._buf], 1)
+        aw = torch.stack([b[3] for b in self._buf], 1)
+        short = [{k: torch.stack([b[4][i][k] for b in self._buf], 1) for k in self._buf[0][4][i]}
+                 for i in range(len(self._buf[0][4]))]
         W = len(self._buf)
         valid = torch.arange(W, device=self.device)[None, :] >= self._valid_from[:, None]
         if bool(valid.any()):
             with self.ctx:
-                loss = self.model.memory_write(self.memory, write_x, executed, nxt, valid)
-            self.write_losses.append(float(loss[valid.any(1)].mean()))
+                loss = self.model.write_long(self.long, short, attn0, executed, nxt, aw, valid,
+                                             self.cfg.train.memory_frame_coef)
+            self.long_losses.append(float(loss[valid.any(1)].mean()))
             self.mem_version += 1
         self._buf.clear()
         self._valid_from.zero_()
-        self.timing["mem"] += time.perf_counter() - t
-
+        self.timing["mem_long"] += time.perf_counter() - t
 
     def snapshot(self) -> list[dict[str, torch.Tensor]]:
-        """현재 기억 Δ 의 복사본 (PPO 학습 때 롤아웃 당시의 기억을 복원하는 데 쓴다)."""
+        """현재 장기 기억 Δ 의 복사본 (PPO 학습 때 롤아웃 당시의 기억을 복원하는 데 쓴다)."""
         self.reset_since.zero_()
-        return [{k: v.detach().clone() for k, v in layer.items()} for layer in self.memory.deltas]
+        return [{k: v.detach().clone() for k, v in layer.items()} for layer in self.long.deltas]
 
 
 class RunningMeanStd:
@@ -253,12 +294,17 @@ def save_checkpoint(path: str, model, opt, scaler, update: int, cfg: RLConfig, e
     tmp = path + ".tmp"
     torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(),
                 "scaler": scaler.state_dict() if scaler is not None else None,
-                "update": update, "config": cfg.to_dict(), **extra}, tmp)
+                "update": update, "config": cfg.to_dict(), "format": CKPT_FORMAT, **extra}, tmp)
     os.replace(tmp, path)
 
 
 def fmt(x: float, spec: str) -> str:
     return "-" if x is None or (isinstance(x, float) and math.isnan(x)) else format(x, spec)
+
+
+def masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    m = mask.float()
+    return (x * m).sum() / m.sum().clamp(min=1.0)
 
 
 def train(cfg: RLConfig) -> None:
@@ -278,31 +324,53 @@ def train(cfg: RLConfig) -> None:
     opt = build_optimizer(model, tc, device)
     ensure_dir(tc.out_dir)
     ckpt_path = os.path.join(tc.out_dir, "ckpt.pt")
+    curve_path = os.path.join(tc.out_dir, "train_curves.png")
     update, stage = 0, 0
     history: list[dict] = []
+    curve: list[dict] = []          # 업데이트마다 로스 (그래프용)
+    session_log: list[list] = []    # 세션마다 [클리어 여부, 클리어 프레임(-1 = 실패), 커리큘럼 단계] (그래프용)
     rms_state = None
     if tc.resume and os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["optimizer"])
-        if scaler is not None and ck.get("scaler"):
-            scaler.load_state_dict(ck["scaler"])
-        update = ck["update"]
-        history = ck.get("history", [])
-        stage = ck.get("curriculum_stage", 0)
-        rms_state = ck.get("ret_rms")
-        print(f"[resume] {ckpt_path} update={update}")
+        if ck.get("format") != CKPT_FORMAT:
+            print(f"[resume] {ckpt_path} 는 이전 형식(입력·기억 구조가 다름)이라 이어서 학습하지 않고 처음부터 학습합니다.")
+        else:
+            model.load_state_dict(ck["model"])
+            opt.load_state_dict(ck["optimizer"])
+            if scaler is not None and ck.get("scaler"):
+                scaler.load_state_dict(ck["scaler"])
+            update = ck["update"]
+            history = ck.get("history", [])
+            curve = ck.get("curve", [])
+            session_log = ck.get("session_log", [])
+            stage = ck.get("curriculum_stage", 0)
+            rms_state = ck.get("ret_rms")
+            print(f"[resume] {ckpt_path} update={update}")
     cfg.save(os.path.join(tc.out_dir, "config.json"))
 
     runner = Runner(model, cfg, device, ctx, tc.n_envs, seed=tc.seed * 7919 + update)
     curriculum = Curriculum(cfg, stage)
     runner.env.set_stage(*curriculum.current)
     metrics = SessionMetrics(tc.metrics_window)
+    metrics.total = len(session_log)
     kind = "기억 신경망" if cfg.model.use_memory else "비교(기억 없음)"
     print(f"[model] {kind} | params {model.num_params() / 1e6:.2f}M | device={device} dtype={dtype} "
-          f"threads={torch.get_num_threads()} | PPO envs {tc.n_envs} x rollout {tc.rollout_len}, "
-          f"epochs {tc.ppo_epochs} x minibatches {tc.ppo_minibatches}")
+          f"threads={torch.get_num_threads()} | PPO envs {tc.n_envs} x rollout {tc.rollout_len} 결정 "
+          f"(키 반복 {cfg.env.action_repeat} 프레임), epochs {tc.ppo_epochs} x minibatches {tc.ppo_minibatches}")
+    if cfg.model.use_memory:
+        print(f"[memory] 단기: 앞쪽 {runner.short and len(runner.short.deltas)} 레이어, 매 결정 | "
+              f"장기: 전체 {len(model.blocks)} 레이어, {tc.memory_long_every} 결정마다 | "
+              f"로스 = 프레임 x{tc.memory_frame_coef} + 행동 CE x{tc.memory_action_practice}(연습)/x{tc.memory_action_real}(실전)")
     print(f"[curriculum] {curriculum.describe()}")
+
+    def save(final: bool = False) -> None:
+        save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
+                        {"history": history, "curve": curve, "session_log": session_log,
+                         "curriculum_stage": curriculum.stage, "ret_rms": ret_rms.state_dict()})
+        try:
+            plot_curves(curve, session_log, curve_path)
+        except Exception as e:  # 그래프 실패로 학습이 멈추지 않게
+            print(f"[plot] 그래프를 그리지 못함: {e}")
 
     model.train()
     N, T, K = tc.n_envs, tc.rollout_len, cfg.vision.frames
@@ -318,32 +386,39 @@ def train(cfg: RLConfig) -> None:
         while update < tc.total_updates:
             opt.set_lr_scale(lr_scale(update, tc.warmup_updates, tc.total_updates, tc.min_lr_ratio))
             # ------------------------------------------------------------ 롤아웃 (그래프 없음)
-            seq = [runner.frames[:, k] for k in range(K)]                    # 관측 열: 스텝 t 의 입력 = seq[t:t+K]
-            hist, acts, logp_old, values, rewards, executed_l = [], [], [], [], [], []
-            snaps, snap_idx, mem_mask, version = [], [], [], None
+            seq = [runner.frames[:, k] for k in range(K)]                    # 관측 열: 결정 t 의 입력 = seq[t:t+K]
+            prac = []                                                        # 결정 t 의 연습 토큰
+            hist, acts, logp_old, values, rewards, executed_l, kinds = [], [], [], [], [], [], []
+            snaps, snap_idx, mem_mask, shorts, version = [], [], [], [], None
             for _ in range(T):
                 if use_mem:
                     if runner.mem_version != version:
                         snaps.append(runner.snapshot())
                         version = runner.mem_version
                     snap_idx.append(len(snaps) - 1)
-                    mem_mask.append(~runner.reset_since)                   # 스냅숏 뒤 초기화된 행은 Δ=0
+                    mem_mask.append(~runner.reset_since)                   # 스냅숏 뒤 초기화된 행은 Δ_장기=0
                 hist.append(runner.actions.clone())
+                prac.append(runner.practice.clone())
                 action, dist, value, _ = runner.act(grad=False)
-                reward, executed, obs, records = runner.step_env(action)
-                metrics.add(records)
-                if curriculum.update(records):
+                if use_mem:
+                    shorts.append(runner.short_used)
+                st = runner.step_env(action)
+                metrics.add(st.records)
+                session_log.extend([bool(r["cleared"]), int(r["clear_time"]) if r["cleared"] else -1, curriculum.stage]
+                                   for r in st.records)
+                if curriculum.update(st.records):
                     runner.env.set_stage(*curriculum.current)
                     print(f"[curriculum] update {update}: {curriculum.describe()} 로 올라감", flush=True)
-                r = reward.cpu().numpy().astype(np.float64)
+                r = st.reward.cpu().numpy().astype(np.float64)
                 disc_ret = disc_ret * tc.gamma + r
                 ret_rms.update(disc_ret)
-                seq.append(obs)
+                seq.append(st.obs)
                 acts.append(action)
                 logp_old.append(dist.log_prob(action))
                 values.append(value.float())
-                rewards.append(reward.float() / math.sqrt(ret_rms.var + 1e-8))
-                executed_l.append(executed)
+                rewards.append(st.reward.float() / math.sqrt(ret_rms.var + 1e-8))
+                executed_l.append(st.executed)
+                kinds.append(st.kind)
             t_learn = time.perf_counter()
             with torch.no_grad():
                 _, _, last_value, _ = runner.act(grad=False)
@@ -356,43 +431,57 @@ def train(cfg: RLConfig) -> None:
                 adv[t] = gae
                 next_v = values_t[t]
             returns = adv + values_t
-            if tc.norm_adv:
-                adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-            seq_t = torch.stack(seq)                                         # (T+K, N, 4, 64, 64)
+            kind_t = torch.stack(kinds)                                      # (T, N)
+            ctrl_t = kind_t == 2                                             # 모델이 조작한 실전 결정
+            demo_t = kind_t == 1                                             # 교과서 플레이 (연습)
+            if tc.norm_adv and bool(ctrl_t.any()):
+                a_c = adv[ctrl_t]
+                adv = (adv - a_c.mean()) / (a_c.std() + 1e-8) if a_c.numel() > 1 else adv - a_c.mean()
+            seq_t = torch.stack(seq)                                         # (T+K, N, 3, 64, 64)
+            prac_t = torch.stack(prac)                                       # (T, N)
             hist_t, acts_t = torch.stack(hist), torch.stack(acts)            # (T, N, K), (T, N)
             logp_t, exe_t = torch.stack(logp_old), torch.stack(executed_l)
             if use_mem:
                 snap_t = [{k: torch.stack([sn[i][k] for sn in snaps]) for k in snaps[0][i]} for i in range(len(snaps[0]))]
                 sidx_t = torch.tensor(snap_idx, device=device)
                 mask_t = torch.stack(mem_mask).float()                       # (T, N)
+                short_t = [{k: torch.stack([sh[i][k] for sh in shorts]) for k in shorts[0][i]}
+                           for i in range(len(shorts[0]))]                   # 레이어별 (T, N, out, in)
+                del snaps, shorts
 
             # ------------------------------------------------------------ PPO 갱신
             total = T * N
             mb = max(1, total // tc.ppo_minibatches)
             kl_sum, clip_sum, n_mb = 0.0, 0.0, 0
+            bc_loss = torch.zeros(())
             for _ in range(tc.ppo_epochs):
                 perm = torch.randperm(total, device=device)
                 for s0 in range(0, total, mb):
                     idx = perm[s0:s0 + mb]
                     ti, ni = idx // N, idx % N
-                    frames = seq_t[ti[:, None] + torch.arange(K, device=device), ni[:, None]]   # (B, K, 4, 64, 64)
-                    memory = None
+                    frames = seq_t[ti[:, None] + torch.arange(K, device=device), ni[:, None]]   # (B, K, 3, 64, 64)
+                    deltas = None
                     if use_mem:
                         si, m = sidx_t[ti], mask_t[ti, ni][:, None, None]
-                        memory = SimpleNamespace(deltas=[{k: v[si, ni] * m for k, v in layer.items()}
-                                                         for layer in snap_t])
+                        long_d = [{k: v[si, ni] * m for k, v in layer.items()} for layer in snap_t]
+                        short_d = [{k: v[ti, ni] for k, v in layer.items()} for layer in short_t]
+                        deltas = combine_deltas(long_d, short_d, len(model.blocks))
                     with ctx:
-                        logits, value, patch_h = model(frames, hist_t[ti, ni], memory)
+                        logits, value, patch_h = model(frames, hist_t[ti, ni], prac_t[ti, ni], deltas)
                         pred = model.predict_next(patch_h, exe_t[ti, ni])
+                    ctrl, demo = ctrl_t[ti, ni], demo_t[ti, ni]
                     dist = torch.distributions.Categorical(logits=logits)
                     logp = dist.log_prob(acts_t[ti, ni])
                     ratio = torch.exp(logp - logp_t[ti, ni])
                     a = adv[ti, ni]
-                    pg_loss = -torch.min(ratio * a, ratio.clamp(1 - tc.clip_eps, 1 + tc.clip_eps) * a).mean()
+                    pg_loss = -masked_mean(torch.min(ratio * a, ratio.clamp(1 - tc.clip_eps, 1 + tc.clip_eps) * a), ctrl)
                     vf_loss = F.mse_loss(value, returns[ti, ni])
-                    ent = dist.entropy().mean()
+                    ent = masked_mean(dist.entropy(), ctrl)
                     aux_loss = F.mse_loss(pred, seq_t[ti + K, ni])
                     loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
+                    if tc.bc_coef > 0:
+                        bc_loss = masked_mean(F.cross_entropy(logits, exe_t[ti, ni], reduction="none"), demo)
+                        loss = loss + tc.bc_coef * bc_loss
                     if scaler is not None:
                         scaler.scale(loss).backward()
                         for o in opt.optimizers.values():
@@ -409,40 +498,45 @@ def train(cfg: RLConfig) -> None:
                     opt.zero_grad(set_to_none=True)
                     moe = model.update_router_biases()
                     with torch.no_grad():
-                        kl_sum += float((logp_t[ti, ni] - logp).mean())
-                        clip_sum += float(((ratio - 1).abs() > tc.clip_eps).float().mean())
+                        kl_sum += float(masked_mean(logp_t[ti, ni] - logp, ctrl))
+                        clip_sum += float(masked_mean(((ratio - 1).abs() > tc.clip_eps).float(), ctrl))
                     n_mb += 1
             update += 1
             learn_time += time.perf_counter() - t_learn
+            sl, ll = runner.short_losses[-T:], runner.long_losses[-max(1, T // max(1, tc.memory_long_every)):]
+            curve.append({"update": update, "sessions": len(session_log), "loss": loss.item(),
+                          "pg": pg_loss.item(), "v": vf_loss.item(), "aux": aux_loss.item(),
+                          "mem_short": float(np.mean(sl)) if sl else None,
+                          "mem_long": float(np.mean(ll)) if ll else None})
 
             if update % tc.log_interval == 0 or update == 1:
                 dt = time.time() - t0
-                fps = (runner.frame_count - frames0) * tc.n_envs / max(dt, 1e-9)
+                fps = (runner.game_frames - frames0) / max(dt, 1e-9)
                 tm = {k: v / max(dt, 1e-9) for k, v in runner.timing.items()}
                 tm["learn"] = learn_time / max(dt, 1e-9)
-                t0, frames0, learn_time = time.time(), runner.frame_count, 0.0
+                t0, frames0, learn_time = time.time(), runner.game_frames, 0.0
                 runner.timing.clear()
                 s = metrics.summary()
-                wl = runner.write_losses[-20:]
-                row = {"update": update, "frames": runner.frame_count * tc.n_envs, "sessions": metrics.total,
+                c = curve[-1]
+                row = {"update": update, "frames": runner.game_frames, "sessions": metrics.total,
                        "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
                        "early": curriculum.current[2],
                        "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
-                       "approx_kl": kl_sum / n_mb, "clip_frac": clip_sum / n_mb,
-                       "aux_mse": aux_loss.item(), "mem_write_mse": float(np.mean(wl)) if wl else None,
+                       "approx_kl": kl_sum / n_mb, "clip_frac": clip_sum / n_mb, "bc": float(bc_loss),
+                       "aux_mse": aux_loss.item(), "mem_short": c["mem_short"], "mem_long": c["mem_long"],
                        "fps": fps, "time_share": tm, **s}
                 history.append(row)
                 msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
                        f"v {vf_loss.item():.4f} ent {ent.item():.2f} kl {kl_sum / n_mb:.4f} clip {clip_sum / n_mb:.2f} "
                        f"aux {aux_loss.item():.4f}"
-                       + (f" mem {row['mem_write_mse']:.4f}" if wl else "")
+                       + (f" bc {float(bc_loss):.3f}" if tc.bc_coef > 0 else "")
+                       + (f" mem 단기 {c['mem_short']:.3f} 장기 {fmt(c['mem_long'], '.3f')}" if c["mem_short"] is not None else "")
                        + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
                        + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
                 msg += f"\n           {curriculum.describe()} | 세션 {metrics.total}"
                 if s:
-                    msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어시간 {fmt(s['clear_time'], '.0f')} "
-                            f"스킵 {s['skip_rate']:.2f} 연습 {s['practice_frames']:.0f}f(교과서 {s['demo_frames']:.0f}f) "
-                            f"변경 {s['mode_changes']:.1f} | "
+                    msg += (f" | 클리어율 {s['clear_rate']:.2f} 클리어프레임 {fmt(s['clear_time'], '.0f')} "
+                            f"실패 {s['fails']:.1f}회 | "
                             + " ".join(f"{g} {fmt(s.get(g + '/clear_rate'), '.2f')}/{fmt(s.get(g + '/clear_time'), '.0f')}"
                                        for g in cfg.env.games))
                 print(msg, flush=True)
@@ -451,18 +545,16 @@ def train(cfg: RLConfig) -> None:
 
             timed_out = tc.time_limit_hours > 0 and time.time() - t_start > tc.time_limit_hours * 3600
             if update % tc.save_interval == 0 or update == tc.total_updates or timed_out:
-                save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
-                                {"history": history, "curriculum_stage": curriculum.stage, "ret_rms": ret_rms.state_dict()})
+                save()
             if timed_out:
                 print(f"[time] 시간 제한 도달: update {update} 저장 후 종료")
                 return
     except KeyboardInterrupt:  # 중지(Ctrl+C, Pydroid 정지 버튼): 저장하고 끝낸다
         opt.zero_grad(set_to_none=True)
-        save_checkpoint(ckpt_path, model, opt, scaler, update, cfg,
-                        {"history": history, "curriculum_stage": curriculum.stage, "ret_rms": ret_rms.state_dict()})
+        save()
         print(f"\n[stop] 중지됨: update {update} 저장 후 종료")
         return
-    print("training done.")
+    print(f"training done. 그래프: {curve_path}")
 
 
 @torch.no_grad()
@@ -474,11 +566,10 @@ def evaluate(model: GameModel, cfg: RLConfig, sessions: int, n_envs: int, seed: 
     model.eval()
     runner = Runner(model, cfg, device, autocast_ctx(dtype, device), n_envs, seed=seed, memory_writes=memory_writes)
     records: list[dict] = []
-    max_frames = max_frames or sessions * (cfg.env.practice_frames + cfg.env.real_frames + 50) // n_envs + 1000
+    max_frames = max_frames or sessions * (cfg.env.practice_frames + cfg.env.real_frames + 50) // n_envs + 1000  # 결정 수 상한
     for _ in range(max_frames):
         action, _, _, _ = runner.act(grad=False, greedy=greedy)
-        _, _, _, recs = runner.step_env(action)
-        records += recs
+        records += runner.step_env(action).records
         if len(records) >= sessions:
             break
     summary = SessionMetrics.summarize(records[:sessions])
