@@ -1,6 +1,9 @@
 """PPO + 다음 프레임 예측 보조 손실로 ViT 가 네 막대 퐁을 클리어하도록 학습.
 
 세션: 400 프레임, 먼저 5점이면 승리(클리어) → 세션 종료.  패배하면 재시작(같은 세션, 타이머 계속).
+커리큘럼 (curriculum): 학습 세션의 공 개수를 1~단계 로 뽑는다.  단계 1(공 1개)에서 시작해, 현재 단계의 최근
+  curriculum_window 세션 클리어율이 curriculum_threshold 이상이면 한 단계 올린다 (최대 PongConfig.max_balls).
+  평가는 항상 원래 설정(공 1~4개)으로 한다.
 행동: 키 5개 독립 베르누이 (모두 꺼짐 = 없음).
 보조 손실: 누른 키를 반영해 다음 화면(원래 화면, 잔상 없음)을 예측하는 BCE (세션이 끝나는 프레임은 제외).
 학습이 끝나면 loss.png (로스), clear.png (클리어율), clear_frames.png (클리어 프레임 수), play.gif (플레이 영상).
@@ -33,13 +36,16 @@ class RLConfig:
     epochs: int = 4
     minibatch: int = 1024
     lr: float = 3e-4
-    ent_coef: float = 0.01
+    ent_coef: float = 0.003
     vf_coef: float = 0.5
     frame_coef: float = 1.0
     max_grad: float = 0.5
     trail_decay: float = 0.5   # 잔상: 중첩 = max(현재, decay × 직전 중첩)
     minutes: float = 15.0
     updates: int = 0           # 0 이면 시간 제한까지
+    curriculum: bool = True    # 공 개수 커리큘럼: 공 1개에서 시작해 클리어율이 오르면 최대 개수를 하나씩 늘림
+    curriculum_threshold: float = 0.7
+    curriculum_window: int = 200
     eval_every: int = 20
     eval_sessions: int = 64
     bin_sessions: int = 100    # 그래프: 이 세션 수씩 묶어 평균
@@ -135,7 +141,7 @@ def train(rc: RLConfig, vc: ViTConfig, pc: PongConfig) -> dict:
     opt = torch.optim.AdamW(model.parameters(), lr=rc.lr, weight_decay=0.0)
     ckpt_path = os.path.join(rc.out, "ckpt.pt")
     update, frames_seen = 0, 0
-    history = {"train": [], "sessions": [], "eval": [], "baselines": {}}
+    history = {"train": [], "sessions": [], "eval": [], "baselines": {}, "level": pc.min_balls}
     if os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if ck["vit_config"] == vc.to_dict() and ck["pong_config"] == dataclasses.asdict(pc):
@@ -155,7 +161,11 @@ def train(rc: RLConfig, vc: ViTConfig, pc: PongConfig) -> dict:
               f"  재시작 {r['restarts']:.2f}", flush=True)
 
     N, T, K, A = rc.n_envs, rc.rollout, vc.frames, vc.actions
-    env = Pong4(N, np.random.default_rng(rc.seed + 1000 + update), pc)
+    if not rc.curriculum:
+        history["level"] = pc.max_balls
+    train_pc = dataclasses.replace(pc, max_balls=history["level"])
+    env = Pong4(N, np.random.default_rng(rc.seed + 1000 + update), train_pc)
+    print(f"[rl] 커리큘럼 단계: 공 {pc.min_balls}~{history['level']}개", flush=True)
     obs = Observer(N, K, A, rc.trail_decay)
     obs.reset(np.ones(N, bool), env.render())
     ep_ret, ep_restarts = np.zeros(N), np.zeros(N)
@@ -204,7 +214,8 @@ def train(rc: RLConfig, vc: ViTConfig, pc: PongConfig) -> dict:
                 ep_restarts += env.restarted
                 for i in np.flatnonzero(done):
                     history["sessions"].append({"clear": bool(env.won[i]), "frames": int(frame_before[i] + 1),
-                                                "return": float(ep_ret[i]), "restarts": int(ep_restarts[i])})
+                                                "return": float(ep_ret[i]), "restarts": int(ep_restarts[i]),
+                                                "level": history["level"]})
                 ep_ret[done] = 0
                 ep_restarts[done] = 0
                 obs.push(nxt, kn, done)
@@ -249,8 +260,15 @@ def train(rc: RLConfig, vc: ViTConfig, pc: PongConfig) -> dict:
                 st["kl"] += (blogp[idx] - logp).mean().item()
                 st["n"] += 1
         update += 1
+        lvl = history["level"]
+        cur = [s for s in history["sessions"][-rc.curriculum_window:] if s["level"] == lvl]
+        if (rc.curriculum and lvl < pc.max_balls and len(cur) == rc.curriculum_window
+                and np.mean([s["clear"] for s in cur]) >= rc.curriculum_threshold):
+            history["level"] = lvl + 1
+            env.cfg = dataclasses.replace(pc, max_balls=lvl + 1)   # 새로 시작하는 세션부터 적용
+            print(f"[rl] 커리큘럼 단계 상승: 공 {pc.min_balls}~{lvl + 1}개 (update {update})", flush=True)
         n = st.pop("n")
-        rec = {"update": update, "frames": frames_seen, "sessions": len(history["sessions"]),
+        rec = {"update": update, "frames": frames_seen, "sessions": len(history["sessions"]), "level": history["level"],
                **{k: v / n for k, v in st.items()}, "sec": time.time() - tu}
         recent = history["sessions"][-100:]
         if recent:
@@ -259,7 +277,7 @@ def train(rc: RLConfig, vc: ViTConfig, pc: PongConfig) -> dict:
                        clear_frames=float(np.mean([s["frames"] for s in cl])) if cl else float("nan"),
                        restarts=float(np.mean([s["restarts"] for s in recent])))
         history["train"].append(rec)
-        print(f"[rl] update {update}  세션 {rec['sessions']}  클리어 {rec.get('clear', float('nan')):.2f}"
+        print(f"[rl] update {update}  공≤{rec['level']}  세션 {rec['sessions']}  클리어 {rec.get('clear', float('nan')):.2f}"
               f"  클리어 프레임 {rec.get('clear_frames', float('nan')):.0f}  보상 {rec.get('ret', float('nan')):.2f}"
               f"  재시작 {rec.get('restarts', float('nan')):.2f}  | pi {rec['pi']:.3f} v {rec['v']:.3f}"
               f" frame {rec['frame']:.4f} ent {rec['ent']:.2f} kl {rec['kl']:.4f}  {rec['sec']:.1f}s", flush=True)
@@ -292,6 +310,7 @@ def plot(history: dict, rc: RLConfig) -> None:
              "eval (greedy)": [(r["sessions"], r["clear"]) for r in history["eval"]]}
     for p, r in history["baselines"].items():
         clear[p] = [(xs[0], r["clear"]), (xs[-1], r["clear"])]
+    clear["ball level / 4"] = [(x, g[-1].get("level", 4) / 4) for x, g in zip(xs, bins)]
     line_plot(clear, os.path.join(out, "clear.png"), title="clear rate", xlabel="sessions")
     cf = {f"train (per {b} sessions)": [(x, float(np.mean([s["frames"] for s in g if s["clear"]])))
                                         for x, g in zip(xs, bins) if any(s["clear"] for s in g)],

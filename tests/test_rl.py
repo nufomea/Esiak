@@ -109,3 +109,32 @@ def test_training_outputs(tmp_path):
     assert hist["train"][-1]["update"] == 2 and hist["sessions"]
     hist = train(RLConfig(**{**rc.__dict__, "updates": 3, "video_sessions": 0}), vc, pc)
     assert hist["train"][-1]["update"] == 3
+
+
+def test_ball_never_passes_through_or_overlaps_paddles():
+    from esiak.pong4 import COL_OPP, ROW_OPP
+    rng = np.random.default_rng(5)
+    env = Pong4(128, rng)
+    for t in range(1500):
+        env.step(env.heuristic_keys() if t % 2 else rng.integers(0, 2, (128, 5)))
+        a = env.active
+        assert ((env.vx != 0) & (env.vy != 0) | ~a).all()
+        for line, pos, u, w in ((COL_ME, env.me_r, env.x, env.y), (COL_OPP, env.opp_l, env.x, env.y),
+                                (ROW_ME, env.me_b, env.y, env.x), (ROW_OPP, env.opp_t, env.y, env.x)):
+            on = a & (u == line) & (w >= pos[:, None]) & (w < pos[:, None] + PADDLE)
+            assert not on.any()
+
+
+def test_paddle_moving_onto_ball_returns_it():
+    env = Pong4(1, np.random.default_rng(0), PongConfig(min_balls=1, max_balls=1))
+    env.me_r[0] = 10
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = COL_ME, 16, 1, 1   # 막대 줄에 있지만 막대 밖
+    env.step(keys(1, DOWN))                                                  # 막대가 내려와 공을 덮음 → 받아침
+    assert env.vx[0, 0] == -1 and env.hits[0] == 1
+
+
+def test_curriculum_raises_level(tmp_path):
+    rc = RLConfig(out=str(tmp_path / "c"), n_envs=8, rollout=64, minibatch=128, epochs=1, updates=2, eval_every=5,
+                  eval_sessions=2, video_sessions=0, curriculum_window=2, curriculum_threshold=0.0)
+    hist = train(rc, ViTConfig(d_model=32, n_layers=1, n_heads=2), PongConfig(session_frames=20))
+    assert hist["level"] >= 2 and hist["sessions"][0]["level"] == 1
