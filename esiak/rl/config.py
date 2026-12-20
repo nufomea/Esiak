@@ -24,7 +24,7 @@ class RLTrainConfig:
     memory_long_every: int = 8
     memory_frame_coef: float = 1.0       # 기록 로스: 다음 프레임 MSE 가중치
     memory_action_practice: float = 1.0  # 기록 로스: 다음 행동(교과서 키) CE 가중치 (연습)
-    memory_action_real: float = 0.1      # 기록 로스: 다음 행동(실행한 키) CE 가중치 (실전)
+    memory_action_real: float = 0.0      # 기록 로스: 다음 행동(실행한 키) CE 가중치 (실전, 0 = 끔: 자기 행동 모방 방지)
     total_updates: int = 20_000
     warmup_updates: int = 20
     min_lr_ratio: float = 0.1
@@ -38,7 +38,7 @@ class RLTrainConfig:
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     aux_coef: float = 1.0           # 다음 프레임 예측 보조 로스
-    bc_coef: float = 0.0            # (선택) 연습 구간 교과서 키 모방 로스 (메인 파라미터, 0 이면 끔)
+    bc_coef: float = 0.5            # 연습 구간 교과서 키 모방 로스 (메인 파라미터, 0 이면 끔)
     # 옵티마이저: Muon (블록 2D 행렬) + AdamW (1D, 임베딩, 헤드, 라우터)
     muon_lr: float = 0.005
     muon_momentum: float = 0.95

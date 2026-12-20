@@ -453,7 +453,7 @@ def train(cfg: RLConfig) -> None:
             total = T * N
             mb = max(1, total // tc.ppo_minibatches)
             kl_sum, clip_sum, n_mb = 0.0, 0.0, 0
-            bc_loss = torch.zeros(())
+            bc_sum, bc_n = 0.0, 0
             for _ in range(tc.ppo_epochs):
                 perm = torch.randperm(total, device=device)
                 for s0 in range(0, total, mb):
@@ -482,6 +482,8 @@ def train(cfg: RLConfig) -> None:
                     if tc.bc_coef > 0:
                         bc_loss = masked_mean(F.cross_entropy(logits, exe_t[ti, ni], reduction="none"), demo)
                         loss = loss + tc.bc_coef * bc_loss
+                        if bool(demo.any()):
+                            bc_sum, bc_n = bc_sum + bc_loss.item(), bc_n + 1
                     if scaler is not None:
                         scaler.scale(loss).backward()
                         for o in opt.optimizers.values():
@@ -502,10 +504,11 @@ def train(cfg: RLConfig) -> None:
                         clip_sum += float(masked_mean(((ratio - 1).abs() > tc.clip_eps).float(), ctrl))
                     n_mb += 1
             update += 1
+            bc_mean = bc_sum / bc_n if bc_n else float("nan")
             learn_time += time.perf_counter() - t_learn
             sl, ll = runner.short_losses[-T:], runner.long_losses[-max(1, T // max(1, tc.memory_long_every)):]
             curve.append({"update": update, "sessions": len(session_log), "loss": loss.item(),
-                          "pg": pg_loss.item(), "v": vf_loss.item(), "aux": aux_loss.item(),
+                          "pg": pg_loss.item(), "v": vf_loss.item(), "aux": aux_loss.item(), "bc": bc_mean,
                           "mem_short": float(np.mean(sl)) if sl else None,
                           "mem_long": float(np.mean(ll)) if ll else None})
 
@@ -522,14 +525,14 @@ def train(cfg: RLConfig) -> None:
                        "stage": curriculum.stage, "goal_level": curriculum.current[0], "rule_prob": curriculum.current[1],
                        "early": curriculum.current[2],
                        "loss_pg": pg_loss.item(), "loss_v": vf_loss.item(), "entropy": ent.item(),
-                       "approx_kl": kl_sum / n_mb, "clip_frac": clip_sum / n_mb, "bc": float(bc_loss),
+                       "approx_kl": kl_sum / n_mb, "clip_frac": clip_sum / n_mb, "bc": bc_mean,
                        "aux_mse": aux_loss.item(), "mem_short": c["mem_short"], "mem_long": c["mem_long"],
                        "fps": fps, "time_share": tm, **s}
                 history.append(row)
                 msg = (f"upd {update:7d} | frames {row['frames'] / 1e6:6.2f}M | {fps:6.0f} fps | pg {pg_loss.item():+.3f} "
                        f"v {vf_loss.item():.4f} ent {ent.item():.2f} kl {kl_sum / n_mb:.4f} clip {clip_sum / n_mb:.2f} "
                        f"aux {aux_loss.item():.4f}"
-                       + (f" bc {float(bc_loss):.3f}" if tc.bc_coef > 0 else "")
+                       + (f" bc {fmt(bc_mean, '.3f')}" if tc.bc_coef > 0 else "")
                        + (f" mem 단기 {c['mem_short']:.3f} 장기 {fmt(c['mem_long'], '.3f')}" if c["mem_short"] is not None else "")
                        + f" | gnorm {float(gnorm):.2f} | experts/tok {moe.get('active_experts', float('nan')):.2f}"
                        + " | 시간비중 " + " ".join(f"{k} {v:.0%}" for k, v in tm.items()))
