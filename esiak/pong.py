@@ -4,6 +4,8 @@
 * 행동: 0 없음, 1 상, 2 하.  한 결정 = 한 프레임.
 * 숨은 규칙 `inverted`: 켜지면 상/하 키가 뒤바뀐다.  세션 중간에 바뀔 수 있다 (적응·기억 시험용).
 * 공을 상대 뒤로 보내면 +1, 놓치면 −1, 내 패들로 받아치면 +0.1.  점수가 나면 상대 패들 앞에서 내 쪽으로 다시 서브.
+* 경기 (goal > 0): 먼저 goal 점을 낸 쪽이 이긴다 (내가 이기면 클리어).  max_frames 를 넘기면 실패로 끝.
+  끝난 판은 바로 새 판으로 초기화되고, 그 프레임의 결과는 last_done / last_won 에 남는다.
 * 교과서(데모) 정책: 공이 내 쪽으로 오면 도착 위치를 계산해 패들을 옮기고, 멀어지는 동안에는 가만히 있는다.
   누르는 키는 현재 규칙(inverted)에 맞게 고른다.  eps 확률로 무작위 키.
 """
@@ -21,18 +23,35 @@ HIT_REWARD = 0.1
 
 
 class VecPong:
-    def __init__(self, n: int, rng: np.random.Generator, size: int = 32):
+    def __init__(self, n: int, rng: np.random.Generator, size: int = 32, opp_period: int = OPP_PERIOD,
+                 goal: int = 0, max_frames: int = 0):
         self.n, self.rng, self.S = n, rng, size
+        self.opp_period, self.goal, self.max_frames = opp_period, goal, max_frames
         self.me_t, self.opp_t = size - 3, 2
         self.t = 0
-        self.me = np.full(n, size // 2 - PADDLE // 2)
-        self.opp = self.me.copy()
         self.inverted = np.zeros(n, bool)
+        self.me = np.zeros(n, np.int64)
+        self.opp = np.zeros(n, np.int64)
         self.bm = np.zeros(n, np.int64)
         self.bt = np.zeros(n, np.int64)
         self.vm = np.zeros(n, np.int64)
         self.vt = np.zeros(n, np.int64)
-        self._serve(np.ones(n, bool))
+        self.score_me = np.zeros(n, np.int64)
+        self.score_opp = np.zeros(n, np.int64)
+        self.frames = np.zeros(n, np.int64)
+        self.last_done = np.zeros(n, bool)
+        self.last_won = np.zeros(n, bool)
+        self.reset(np.ones(n, bool))
+
+    def reset(self, mask: np.ndarray) -> None:
+        """mask 인 판을 새로 시작 (패들 가운데, 점수 0, 서브)."""
+        mid = self.S // 2 - PADDLE // 2
+        self.me[mask] = mid
+        self.opp[mask] = mid
+        self.score_me[mask] = 0
+        self.score_opp[mask] = 0
+        self.frames[mask] = 0
+        self._serve(mask)
 
     # ------------------------------------------------------------------ 규칙
     def _serve(self, mask: np.ndarray) -> None:
@@ -59,7 +78,7 @@ class VecPong:
         S, P = self.S, PADDLE
         self.t += 1
         self.me = np.clip(self.me + self.direction(keys), 0, S - P)
-        if self.t % OPP_PERIOD == 0:
+        if self.t % self.opp_period == 0:
             self.opp = np.clip(self.opp + np.sign(self.bm - (self.opp + P // 2)), 0, S - P)
 
         nm = self.bm + self.vm
@@ -84,6 +103,14 @@ class VecPong:
         win, lose = self.bt <= 0, self.bt >= S - 1
         reward += win.astype(np.float32) - lose.astype(np.float32)
         self._serve(win | lose)
+        self.frames += 1
+        self.score_me += win
+        self.score_opp += lose
+        self.last_won = (self.goal > 0) & (self.score_me >= self.goal)
+        self.last_done = self.last_won | ((self.goal > 0) & (self.score_opp >= self.goal))
+        if self.max_frames:
+            self.last_done |= self.frames >= self.max_frames
+        self.reset(self.last_done)
         return reward
 
     # ------------------------------------------------------------------ 화면

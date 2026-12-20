@@ -2,15 +2,19 @@
 
 stage
 -----
-train   : --model memory | nomem | full | all (기본 memory).
+rl      : (기본) ViT + PPO 로 일반 퐁(먼저 3점) 클리어 학습.  출력 /kaggle/working/runs/rl/
+          (ckpt.pt, metrics.json, clear.png = 클리어율, points.png = 판당 점수, train.log).
+          /kaggle/input 에 이전 출력(runs/rl/ckpt.pt)이 있으면 이어서 학습.  --hours 시간이 되면 저장 후 끝.
+train   : (기억 검증용 지도학습) --model memory | nomem | full | all (기본 memory).
           memory = 기억 모델, nomem = 기억 없음(같은 어텐션 창), full = 기억 없이 전체 어텐션(상한 기준선).
           /kaggle/input 에 같은 모델의 이전 출력(runs/<모델>/ckpt.pt)이 있으면 step 이 가장 큰 것에서 이어서 학습.
           --hours 시간(기본 11)이 되면 저장 후 끝.  all 은 세 모델을 동시에 학습 (CPU 코어를 나눠 씀).
           출력: /kaggle/working/runs/<모델>/ (ckpt.pt, metrics.json, curves.png, train.log)
 compare : /kaggle/working/runs 의 모든 모델 마지막 평가를 표로 출력 + runs/compare.png (규칙 변경 뒤 적응 곡선)
 
-예) python kaggle/run.py --stage train --model all --hours 11
-그 밖의 인자는 scripts/train.py 로 전달된다 (예: --d_model 192 --n_layers 4).
+예) python kaggle/run.py --stage rl --hours 11
+    python kaggle/run.py --stage train --model all --hours 11
+그 밖의 인자는 scripts/rl.py (rl) 또는 scripts/train.py (train) 로 전달된다 (예: --d_model 192 --n_layers 4).
 """
 from __future__ import annotations
 
@@ -32,7 +36,8 @@ def ckpt_step(path: str) -> int:
     import torch
 
     try:
-        return int(torch.load(path, map_location="cpu", weights_only=False).get("step", -1))
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        return int(ck.get("step", ck.get("update", -1)))
     except Exception as e:
         print(f"[kaggle] 체크포인트를 읽지 못함: {path} ({e})")
         return -1
@@ -52,7 +57,7 @@ def prepare(name: str) -> str:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--stage", default="train", choices=["train", "compare"])
+    p.add_argument("--stage", default="rl", choices=["rl", "train", "compare"])
     p.add_argument("--model", default="memory", choices=[*MODELS, "all"])
     p.add_argument("--hours", type=float, default=11.0)
     a, rest = p.parse_known_args()
@@ -61,13 +66,18 @@ def main() -> None:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "compare.py"), *runs,
                         "--out", os.path.join(RUNS, "compare.png")], check=True)
         return
-    names = list(MODELS) if a.model == "all" else [a.model]
+    if a.stage == "rl":
+        names, jobs = ["rl"], {"rl": ("rl.py", [])}
+    else:
+        names = list(MODELS) if a.model == "all" else [a.model]
+        jobs = {n: ("train.py", MODELS[n]) for n in names}
     threads = max(1, (os.cpu_count() or 4) // len(names))
     procs = []
     for name in names:
         out = prepare(name)
-        cmd = [sys.executable, "-u", os.path.join(REPO, "scripts", "train.py"), "--out", out,
-               "--minutes", str(a.hours * 60), "--threads", str(threads), *MODELS[name], *rest]
+        script, extra = jobs[name]
+        cmd = [sys.executable, "-u", os.path.join(REPO, "scripts", script), "--out", out,
+               "--minutes", str(a.hours * 60), "--threads", str(threads), *extra, *rest]
         print("$", " ".join(cmd), flush=True)
         log = open(os.path.join(out, "train.log"), "a", encoding="utf-8")
         procs.append((name, subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
