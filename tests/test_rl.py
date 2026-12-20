@@ -1,57 +1,111 @@
 import numpy as np
 import torch
 
-from esiak.pong import UP, VecPong
-from esiak.rl import History, RLConfig, evaluate, train
-from esiak.vit import START, ViTConfig, ViTPolicy
+from esiak.pong4 import COL_ME, DOWN, PADDLE, RIGHT, ROW_ME, SPECIAL, UP, Pong4, PongConfig
+from esiak.rl import Observer, RLConfig, bern, play, train
+from esiak.vit import ACTION_DIM, ViT, ViTConfig
 
 
-def test_match_ends_at_goal_and_resets():
-    env = VecPong(4, np.random.default_rng(0), goal=1, opp_period=3)
-    done_seen = False
-    for _ in range(400):
-        env.step(np.full(4, UP))   # 계속 위로만 → 곧 실점
-        if env.last_done.any():
-            done_seen = True
-            i = np.flatnonzero(env.last_done)[0]
-            assert not env.last_won[i]
-            assert env.score_me[i] == 0 and env.score_opp[i] == 0 and env.frames[i] == 0
-            break
-    assert done_seen
+def keys(n, *pressed):
+    k = np.zeros((n, 5), np.int64)
+    for p in pressed:
+        k[:, p] = 1
+    return k
 
 
-def test_max_frames_ends_match():
-    env = VecPong(2, np.random.default_rng(0), goal=100, max_frames=5)
-    for _ in range(4):
-        env.step(np.zeros(2, int))
-        assert not env.last_done.any()
-    env.step(np.zeros(2, int))
-    assert env.last_done.all() and not env.last_won.any()
+def test_simultaneous_keys_move_both_paddles():
+    env = Pong4(2, np.random.default_rng(0))
+    r0, b0 = env.me_r.copy(), env.me_b.copy()
+    env.step(keys(2, DOWN, RIGHT))
+    assert (env.me_r == r0 + 1).all() and (env.me_b == b0 + 1).all()
+    env.step(keys(2, UP, DOWN))          # 상하 동시 → 제자리
+    assert (env.me_r == r0 + 1).all()
 
 
-def test_history_push_and_reset():
-    h = History(2, 3, 2, 32)
-    obs = np.ones((2, 32, 32), np.uint8)
-    h.push(obs, None)
-    h.push(obs * 0, np.array([1, 2]), done=np.array([False, True]))
-    assert h.actions.tolist() == [[START, 1], [START, START]]
-    assert h.frames[0, -2].sum() == 1024 and h.frames[1, :-1].sum() == 0
+def test_render_single_channel_and_ball_count():
+    env = Pong4(64, np.random.default_rng(1))
+    f = env.render()
+    assert f.shape == (64, 32, 32) and set(np.unique(f)) <= {0.0, 1.0}
+    nb = env.active.sum(1)
+    assert nb.min() >= 1 and nb.max() <= 4 and len(set(nb)) > 1
 
 
-def test_vit_shapes_and_time_layout():
-    cfg = ViTConfig(patch=8, d_model=32, n_layers=1, n_heads=2)
-    m = ViTPolicy(cfg)
-    logits, v = m(torch.zeros(5, 4, 32, 32, dtype=torch.uint8), torch.full((5, 4), START))
-    assert logits.shape == (5, 3) and v.shape == (5,)
-    assert m.frame_time.tolist() == [3, 2, 1, 0] and m.action_time.tolist() == [4, 3, 2, 1]
+def test_boost_only_near_my_paddle():
+    env = Pong4(1, np.random.default_rng(0), PongConfig(min_balls=1, max_balls=1))
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = COL_ME - 2, env.me_r[0] + 2, -1, 0
+    env.step(keys(1, SPECIAL))
+    assert env.boost[0, 0] == PongConfig().boost_frames - 1
+    x_before = env.x[0, 0]
+    env.step(keys(1))
+    assert x_before - env.x[0, 0] == 2   # 2배 속도
+    env.x[0, 0], env.y[0, 0], env.boost[0, 0] = 16, 16, 0
+    env.step(keys(1, SPECIAL))
+    assert env.boost[0, 0] == 0
 
 
-def test_ppo_short_run(tmp_path):
-    cfg = RLConfig(out=str(tmp_path / "rl"), n_envs=4, rollout=16, minibatch=32, epochs=1, updates=2,
-                   eval_every=1, eval_episodes=2, max_frames=60)
+def test_rewards_score_win_restart_timeout():
+    c = PongConfig(min_balls=1, max_balls=1, win_points=2, session_frames=50)
+    env = Pong4(1, np.random.default_rng(0), c)
+    # 내 득점: 공을 왼쪽 밖으로
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = 0, 16, -1, 0
+    env.opp_l[0] = 25
+    r = env.step(keys(1))
+    assert np.isclose(r[0], 0.5 - 0.001) and env.score_me[0] == 1
+    # 상대가 2점 → 패배(−1) + 재시작(−0.5) + 실점(−0.5)
+    env.score_opp[0] = 1
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = 31, 3, 1, 0
+    env.me_r[0] = 20
+    r = env.step(keys(1))
+    assert np.isclose(r[0], -0.5 - 1.0 - 0.5 - 0.001) and env.restarted[0] and not env.done[0]
+    assert env.score_me[0] == 0 and env.score_opp[0] == 0
+    # 시간 초과 −2
+    env.frame[0] = 49
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = 16, 16, 1, 0
+    r = env.step(keys(1))
+    assert env.done[0] and not env.won[0] and np.isclose(r[0], -2.001)
+    assert env.frame[0] == 0      # 새 세션
+
+
+def test_win_ends_session():
+    c = PongConfig(min_balls=1, max_balls=1, win_points=1)
+    env = Pong4(1, np.random.default_rng(0), c)
+    env.x[0, 0], env.y[0, 0], env.vx[0, 0], env.vy[0, 0] = 0, 16, -1, 0
+    env.opp_l[0] = 25
+    r = env.step(keys(1))
+    assert env.done[0] and env.won[0] and np.isclose(r[0], 0.5 + 1.0 - 0.001)
+
+
+def test_observer_trail_and_actions():
+    o = Observer(1, 2, 8, 0.5)
+    f = np.zeros((1, 32, 32), np.float32)
+    f[0, 5, 5] = 1
+    o.reset(np.ones(1, bool), f)
+    g = np.zeros((1, 32, 32), np.float32)
+    g[0, 5, 6] = 1
+    o.push(g, keys(1, UP), np.zeros(1, bool))
+    assert o.frames[0, 1, 5, 6] == 1 and o.frames[0, 1, 5, 5] == 0.5 and o.frames[0, 0, 5, 5] == 1
+    assert o.actions[0, -1].tolist() == [1, 0, 0, 0, 0, 0] and o.actions[0, 0, 5] == 1
+    o.push(g, keys(1), np.ones(1, bool))
+    assert o.frames[0, 0].sum() == 0 and o.actions[0, :, 5].all()
+
+
+def test_vit_and_bernoulli():
+    m = ViT(ViTConfig(d_model=32, n_layers=1, n_heads=2))
+    logits, v, h = m(torch.rand(3, 2, 32, 32), torch.zeros(3, 8, ACTION_DIM))
+    assert logits.shape == (3, 5) and v.shape == (3,) and m.predict_frame(h, logits > 0).shape == (3, 1024)
+    logp, ent = bern(torch.zeros(1, 5), torch.ones(1, 5))
+    assert torch.isclose(logp, torch.tensor([5 * float(np.log(0.5))]), atol=1e-5).all()
+    assert torch.isclose(ent, torch.tensor([5 * float(np.log(2))]), atol=1e-5).all()
+
+
+def test_training_outputs(tmp_path):
+    rc = RLConfig(out=str(tmp_path / "rl"), n_envs=4, rollout=32, minibatch=64, epochs=1, updates=2, eval_every=1,
+                  eval_sessions=2, bin_sessions=1, video_sessions=1)
     vc = ViTConfig(d_model=32, n_layers=1, n_heads=2)
-    hist = train(cfg, vc)
-    assert hist["eval"][-1]["update"] == 2 and (tmp_path / "rl" / "clear.png").exists()
-    assert hist["baselines"]["demo"]["clear"] >= 0
-    hist = train(RLConfig(**{**cfg.__dict__, "updates": 3}), vc)
+    pc = PongConfig(session_frames=30)
+    hist = train(rc, vc, pc)
+    for f in ("loss.png", "clear.png", "clear_frames.png", "play.gif", "metrics.json"):
+        assert (tmp_path / "rl" / f).exists(), f
+    assert hist["train"][-1]["update"] == 2 and hist["sessions"]
+    hist = train(RLConfig(**{**rc.__dict__, "updates": 3, "video_sessions": 0}), vc, pc)
     assert hist["train"][-1]["update"] == 3

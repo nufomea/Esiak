@@ -2,8 +2,8 @@
 
 stage
 -----
-rl      : (기본) ViT + PPO 로 일반 퐁(먼저 3점) 클리어 학습.  출력 /kaggle/working/runs/rl/
-          (ckpt.pt, metrics.json, clear.png = 클리어율, points.png = 판당 점수, train.log).
+rl      : (기본) ViT + PPO 로 네 막대 퐁 클리어 학습.  출력 /kaggle/working/runs/rl/
+          (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
           /kaggle/input 에 이전 출력(runs/rl/ckpt.pt)이 있으면 이어서 학습.  --hours 시간이 되면 저장 후 끝.
 train   : (기억 검증용 지도학습) --model memory | nomem | full | all (기본 memory).
           memory = 기억 모델, nomem = 기억 없음(같은 어텐션 창), full = 기억 없이 전체 어텐션(상한 기준선).
