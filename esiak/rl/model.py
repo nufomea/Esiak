@@ -1,9 +1,13 @@
 """게임 모델: 최근 K 프레임(RGB 64x64)을 패치 토큰으로 보는 트랜스포머 + 정책·가치·다음 프레임 예측 헤드.
 
-* 프레임을 p x p 패치 토큰으로 자르고, 최근 K 프레임 토큰 + 읽기(readout) 토큰 + 연습 토큰을 양방향 어텐션으로 본다.
-  연습 토큰: 연습 구간(교과서 플레이를 보는 중)이면 '연습', 아니면 '실전' 임베딩.
-* 각 프레임 토큰에는 그 프레임 직후에 실행된 키(교과서 플레이면 교과서가 누른 키, 마지막 프레임은 '아직 모름')의
-  임베딩(action_emb)을 더한다.  다음 프레임 예측의 행동 조건은 따로 둔 임베딩(next_action_emb)을 쓴다 (공유하지 않음).
+* 토큰: [최근 K 프레임의 패치 토큰][지난 M 개 행동 토큰][읽기(readout) 토큰][연습 토큰], 마스크 없는 양방향 어텐션.
+  - 패치 토큰 = 패치 임베딩 + 패치 위치 임베딩 (+ 시간 임베딩)
+  - 행동 토큰 = 실행된 키 임베딩 (교과서 플레이면 교과서가 누른 키, 기록이 없으면 '모름') (+ 시간 임베딩)
+  - 시간 = 몇 결정 전인지.  ago 프레임과, 그 프레임 직후에 실행된 행동이 같은 시간값을 가진다.
+    time_encoding="emb": 학습된 시간 임베딩을 더한다.  "rope": 시간 축 RoPE (q/k 의 앞쪽 rope_frac 차원만 회전,
+    읽기·연습 토큰은 회전 없음 = 현재 시점).  패치 위치는 어느 쪽이든 학습된 임베딩.
+  - 연습 토큰: 연습 구간(교과서 플레이를 보는 중)이면 '연습', 아니면 '실전' 임베딩.
+* 다음 프레임 예측의 행동 조건은 따로 둔 임베딩(next_action_emb)을 쓴다 (공유하지 않음).
 * 블록은 pre-norm Block (양방향 어텐션 + MoE/zero expert).  use_memory=True 이면 공유 전문가 자리가 기억 신경망,
   False 이면 같은 크기의 일반 SwiGLU 공유 전문가 (비교 모델).
 * 출력: 정책 logits (6 키), 가치, 다음 프레임 예측 (행동 조건부, RGB 64x64).
@@ -36,9 +40,13 @@ Deltas = list  # 레이어별 {w1, w3, w2} -> (B, out, in) 또는 None
 
 @dataclass
 class VisionConfig:
-    frames: int = 2       # 어텐션이 보는 최근 프레임 수 (K)
+    frames: int = 4       # 어텐션이 보는 최근 프레임 수 (K)
     patch: int = 8        # 패치 크기 (64/8 = 8x8 = 64 패치)
     channels: int = 3     # RGB
+    actions: int = 8      # 행동 토큰 수 (지난 M 번의 결정에서 실행된 키)
+    time_encoding: str = "emb"   # emb (학습된 시간 임베딩) | rope (시간 축 RoPE)
+    rope_frac: float = 0.5       # rope: 머리 차원 중 회전할 비율
+    rope_base: float = 100.0     # rope: 주파수 밑
 
 
 def combine_deltas(long: Deltas | None, short: Deltas | None, n_layers: int) -> Deltas | None:
@@ -64,13 +72,29 @@ class GameModel(nn.Module):
         self.n_patches = self.grid * self.grid
         self.patch_dim = vcfg.channels * vcfg.patch * vcfg.patch
         self.n_frame_tokens = vcfg.frames * self.n_patches
-        self.seq_len = self.n_frame_tokens + 2          # + 읽기 토큰 + 연습 토큰
+        self.n_action_tokens = vcfg.actions
+        self.readout_idx = self.n_frame_tokens + self.n_action_tokens
+        self.seq_len = self.readout_idx + 2              # + 읽기 토큰 + 연습 토큰
+        assert vcfg.time_encoding in ("emb", "rope"), vcfg.time_encoding
 
         self.patch_embed = nn.Linear(self.patch_dim, d)
-        self.pos_emb = nn.Parameter(torch.zeros(self.seq_len, d))
+        self.pos_emb = nn.Parameter(torch.zeros(self.n_patches, d))   # 패치 위치 (프레임 공통)
+        n_time = max(vcfg.frames, vcfg.actions + 1)
+        self.time_emb = nn.Embedding(n_time, d) if vcfg.time_encoding == "emb" else None
         self.readout_emb = nn.Parameter(torch.zeros(1, d))
         self.phase_emb = nn.Embedding(2, d)              # 0 실전, 1 연습
-        self.action_emb = nn.Embedding(N_ACTIONS + 1, d)  # 입력: 관측 기록의 실행된 키
+        self.action_emb = nn.Embedding(N_ACTIONS + 1, d)  # 행동 토큰: 실행된 키 (N_ACTIONS = 모름)
+        # 토큰별 시간값 (몇 결정 전): 프레임 K-1..0, 행동 M..1, 읽기·연습 0
+        frame_t = torch.arange(vcfg.frames - 1, -1, -1).repeat_interleave(self.n_patches)
+        action_t = torch.arange(vcfg.actions, 0, -1)
+        self.register_buffer("token_time", torch.cat([frame_t, action_t, torch.zeros(2, dtype=torch.long)]),
+                             persistent=False)
+        if vcfg.time_encoding == "rope":
+            n_freq = max(1, int(cfg.head_dim * vcfg.rope_frac) // 2)
+            inv = vcfg.rope_base ** (-torch.arange(n_freq).float() / n_freq)
+            ang = self.token_time.float()[:, None] * inv[None]            # (S, F)
+            self.register_buffer("rope_cos", ang.cos(), persistent=False)
+            self.register_buffer("rope_sin", ang.sin(), persistent=False)
         self.next_action_emb = nn.Embedding(N_ACTIONS, d)  # 다음 프레임 예측의 행동 조건 (따로 둠)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layers))
         self.norm = RMSNorm(d, cfg.norm_eps)
@@ -109,20 +133,27 @@ class GameModel(nn.Module):
         x = patches.view(B, g, g, C, p, p).permute(0, 3, 1, 4, 2, 5)
         return x.reshape(B, C, g * p, g * p)
 
+    @property
+    def rope(self):
+        return (self.rope_cos, self.rope_sin) if self.vcfg.time_encoding == "rope" else None
+
     def embed(self, frames: torch.Tensor, actions: torch.Tensor, practice: torch.Tensor) -> torch.Tensor:
-        """frames (B, K, 3, 64, 64), actions (B, K), practice (B,) bool → 토큰 (B, K*P+2, d)"""
-        B, K = actions.shape
-        x = self.patch_embed(self.patchify(frames))                     # (B, K, P, d)
-        x = x + self.action_emb(actions)[:, :, None, :]
+        """frames (B, K, 3, 64, 64), actions (B, M) 오래된 것부터, practice (B,) bool → 토큰 (B, K*P+M+2, d)"""
+        B, K = frames.shape[:2]
+        x = self.patch_embed(self.patchify(frames)) + self.pos_emb      # (B, K, P, d)
         x = x.reshape(B, K * self.n_patches, -1)
+        a = self.action_emb(actions).to(x.dtype)                         # (B, M, d)
         extra = torch.stack([self.readout_emb[0].expand(B, -1), self.phase_emb(practice.long())], 1)
-        x = torch.cat([x, extra.to(x.dtype)], dim=1)
-        return x + self.pos_emb
+        x = torch.cat([x, a, extra.to(x.dtype)], dim=1)
+        if self.time_emb is not None:                                    # 읽기·연습 토큰에는 시간 없음
+            t = self.time_emb(self.token_time[:self.readout_idx]).to(x.dtype)
+            x = x + F.pad(t, (0, 0, 0, 2))
+        return x
 
     def _outputs(self, x: torch.Tensor):
         """마지막 블록 출력 → (logits, value, patch_h).  patch_h: 최근 프레임 패치의 최종 표현 (B, P, d)."""
         x = self.norm(x)
-        readout = x[:, self.n_frame_tokens]
+        readout = x[:, self.readout_idx]
         patch_h = x[:, self.n_frame_tokens - self.n_patches:self.n_frame_tokens]
         return self.policy_head(readout).float(), self.value_head(readout).float().squeeze(-1), patch_h
 
@@ -134,14 +165,15 @@ class GameModel(nn.Module):
         deltas: 레이어별 기억 Δ (combine_deltas 결과) 또는 None (기본값 W0)."""
         x = self.embed(frames, actions, practice)
         attn0 = None
+        rope = self.rope
         for i, block in enumerate(self.blocks):
             delta = deltas[i] if deltas is not None else None
             if i == 0 and return_attn0:
-                x = x + block.attn(block.attn_norm(x))
+                x = x + block.attn(block.attn_norm(x), rope)
                 attn0 = x.detach()
                 x = x + block.ffn(block.ffn_norm(x), delta)
             else:
-                x = block(x, delta)
+                x = block(x, delta, rope)
         out = self._outputs(x)
         return out + (attn0,) if return_attn0 else out
 
@@ -169,7 +201,7 @@ class GameModel(nn.Module):
         for i in range(n_blocks):
             blk = self.blocks[i]
             if i > 0:
-                x = x + blk.attn(blk.attn_norm(x))
+                x = x + blk.attn(blk.attn_norm(x), self.rope)
             x = x + blk.ffn(blk.ffn_norm(x), deltas[i])
         logits, _, patch_h = self._outputs(x)
         pred = self.predict_next(patch_h, executed)

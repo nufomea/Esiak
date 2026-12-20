@@ -20,7 +20,7 @@ def tiny_model(**kw) -> GameModel:
 
 def inputs(B=2, K=2):
     torch.manual_seed(1)
-    return torch.rand(B, K, 3, 64, 64), torch.randint(0, 7, (B, K)), torch.tensor([True, False][:B] * (B // 2 or 1))
+    return torch.rand(B, K, 3, 64, 64), torch.randint(0, 7, (B, 8)), torch.tensor([True, False][:B] * (B // 2 or 1))
 
 
 # ---------------------------------------------------------------- 레이어 / MoE
@@ -175,3 +175,39 @@ def test_scaler_not_used_without_fp16():
     st = model.init_memory_state(2, n_layers=1)
     model.write_short(st, None, *write_args(model))  # fp32: 스케일러 미사용
     assert st.step == 1 and model.short_memory_scaler.skipped == 0
+
+
+# ---------------------------------------------------------------- 토큰 구조 / 시간 축
+def test_token_layout_and_time():
+    model = tiny_model()
+    P, K, M = model.n_patches, 2, 8
+    assert model.seq_len == K * P + M + 2 and model.readout_idx == K * P + M
+    t = model.token_time.tolist()
+    assert t[:P] == [1] * P and t[P:2 * P] == [0] * P          # 오래된 프레임 1, 최신 프레임 0
+    assert t[2 * P:2 * P + M] == list(range(M, 0, -1)) and t[-2:] == [0, 0]
+
+
+def test_rope_relative_time():
+    from esiak.model.attention import apply_rope
+    torch.manual_seed(0)
+    F = 3
+    inv = 10.0 ** (-torch.arange(F).float() / F)
+    times = torch.tensor([0.0, 2.0, 5.0, 7.0])
+    ang = times[:, None] * inv
+    rope = (ang.cos(), ang.sin())
+    q = torch.randn(1, 1, 1, 8).expand(1, 1, 4, 8)
+    k = torch.randn(1, 1, 1, 8).expand(1, 1, 4, 8)
+    rq, rk = apply_rope(q, rope), apply_rope(k, rope)
+    dots = rq[0, 0] @ rk[0, 0].T
+    assert torch.allclose(dots[1, 0], dots[3, 2], atol=1e-5)    # 시간 차이(2)만 같으면 점수도 같다
+    assert torch.allclose(rq[0, 0, 0], q[0, 0, 0])               # 시간 0 = 회전 없음
+    assert torch.allclose(rq[..., 6:], q[..., 6:])               # 회전하지 않는 차원은 그대로
+
+
+def test_rope_model_forward():
+    torch.manual_seed(0)
+    model = GameModel(tiny_cfg(), VisionConfig(frames=2, time_encoding="rope")).eval()
+    assert model.time_emb is None and model.rope is not None
+    frames, acts, prac = inputs()
+    logits, value, ph = model(frames, acts, prac)
+    assert logits.shape == (2, 6) and ph.shape == (2, model.n_patches, 64)

@@ -25,9 +25,13 @@
     "memory_weight_decay": 0.0
   },
   "vision": {
-    "frames": 2,
+    "frames": 4,
     "patch": 8,
-    "channels": 3
+    "channels": 3,
+    "actions": 8,
+    "time_encoding": "emb",
+    "rope_frac": 0.5,
+    "rope_base": 100.0
   },
   "env": {
     "games": [

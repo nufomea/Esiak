@@ -9,7 +9,7 @@ import torch.nn as nn
 from .muon import Muon
 
 # 2D 이지만 관례상 AdamW 로 학습하는 파라미터 (이름 일부 일치)
-ADAMW_2D_KEYWORDS = ("router.gate", "patch_embed", "pos_emb", "readout_emb", "phase_emb", "action_emb", "_head")  # action_emb: next_action_emb 포함
+ADAMW_2D_KEYWORDS = ("router.gate", "patch_embed", "pos_emb", "readout_emb", "phase_emb", "time_emb", "action_emb", "_head")  # action_emb: next_action_emb 포함
 
 
 def split_params(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter], list[str], list[str]]:

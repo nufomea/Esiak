@@ -10,7 +10,7 @@
     결정마다 단기 기억, 장기 기억이 바뀔 때마다 그 상태를 저장 → 학습 때 각 결정이 실제로 쓴 기억을 그대로 복원
 보상 스케일 정규화 (할인 리턴의 이동 표준편차로 나눔) → GAE (세션이 이어지는 연속 과제로 취급)
 ppo_epochs 번 × ppo_minibatches 개 미니배치: 클리핑 정책 로스 + 엔트로피 (모델이 조작한 실전 결정만)
-    + 가치 + 다음 프레임 예측 로스 [+ 연습 교과서 키 모방 (bc_coef)] → 메인 파라미터 갱신 (Muon + AdamW)
+    + 가치 + 다음 프레임 예측 로스 + 연습 교과서 키 모방 (bc_coef, 행동 기록을 가린 입력) → 메인 파라미터 갱신 (Muon + AdamW)
 
 같은 Runner 를 '평가'(메인 파라미터 고정, 기억만 갱신)와 플레이 영상에도 쓴다.
 """
@@ -34,7 +34,7 @@ from .config import RLConfig
 from .model import UNKNOWN_ACTION, GameModel, combine_deltas
 from .plot import plot_curves
 
-CKPT_FORMAT = 2  # RGB 입력·연습 토큰·단기/장기 기억 (이전 형식 체크포인트는 이어서 학습하지 않는다)
+CKPT_FORMAT = 3  # 행동 토큰·패치 위치/시간 분리 (이전 형식 체크포인트는 이어서 학습하지 않는다)
 
 
 def resolve_device(name: str) -> str:
@@ -158,7 +158,7 @@ class Runner:
         K = cfg.vision.frames
         obs = torch.from_numpy(self.env.observe()).to(device)
         self.frames = obs[:, None].repeat(1, K, 1, 1, 1)                  # (N, K, 3, 64, 64)
-        self.actions = torch.full((n_envs, K), UNKNOWN_ACTION, dtype=torch.long, device=device)
+        self.actions = torch.full((n_envs, cfg.vision.actions), UNKNOWN_ACTION, dtype=torch.long, device=device)  # 지난 M 개 키
         self.practice = torch.from_numpy(self.env.practice()).to(device)  # (N,) 지금 관측이 연습 구간인지
         self.use_memory = model.cfg.use_memory
         self.memory_writes = memory_writes and self.use_memory
@@ -223,10 +223,8 @@ class Runner:
                 self.short_losses.append(float(loss[valid].mean()))
             self._buf.append((self._attn0, executed, obs, aw, self.short_used))
             self.timing["mem_short"] += time.perf_counter() - t
-        # 관측 기록 갱신: 마지막 프레임의 행동을 채우고 한 칸 민다
-        acts = self.actions.clone()
-        acts[:, -1] = executed
-        self.actions = torch.cat([acts[:, 1:], torch.full_like(acts[:, :1], UNKNOWN_ACTION)], dim=1)
+        # 관측 기록 갱신: 행동·프레임 기록을 한 칸 밀고 최신 것을 붙인다
+        self.actions = torch.cat([self.actions[:, 1:], executed[:, None]], dim=1)
         self.frames = torch.cat([self.frames[:, 1:], obs[:, None]], dim=1)
         self.practice = torch.from_numpy(res.practice).to(dev)
         self.frame_count += 1
@@ -439,7 +437,7 @@ def train(cfg: RLConfig) -> None:
                 adv = (adv - a_c.mean()) / (a_c.std() + 1e-8) if a_c.numel() > 1 else adv - a_c.mean()
             seq_t = torch.stack(seq)                                         # (T+K, N, 3, 64, 64)
             prac_t = torch.stack(prac)                                       # (T, N)
-            hist_t, acts_t = torch.stack(hist), torch.stack(acts)            # (T, N, K), (T, N)
+            hist_t, acts_t = torch.stack(hist), torch.stack(acts)            # (T, N, M), (T, N)
             logp_t, exe_t = torch.stack(logp_old), torch.stack(executed_l)
             if use_mem:
                 snap_t = [{k: torch.stack([sn[i][k] for sn in snaps]) for k in snaps[0][i]} for i in range(len(snaps[0]))]
@@ -479,11 +477,17 @@ def train(cfg: RLConfig) -> None:
                     ent = masked_mean(dist.entropy(), ctrl)
                     aux_loss = F.mse_loss(pred, seq_t[ti + K, ni])
                     loss = pg_loss + tc.vf_coef * vf_loss - tc.ent_coef * ent + tc.aux_coef * aux_loss
-                    if tc.bc_coef > 0:
-                        bc_loss = masked_mean(F.cross_entropy(logits, exe_t[ti, ni], reduction="none"), demo)
+                    if tc.bc_coef > 0 and bool(demo.any()):
+                        # 교과서 키 모방: 행동 기록을 '모름'으로 가린 입력으로 (직전 키 따라 하기 지름길 차단)
+                        di = demo.nonzero(as_tuple=True)[0]
+                        d_deltas = None if deltas is None else [
+                            {k: v[di] for k, v in layer.items()} if layer is not None else None for layer in deltas]
+                        masked = torch.full_like(hist_t[ti[di], ni[di]], UNKNOWN_ACTION)
+                        with ctx:
+                            d_logits = model(frames[di], masked, prac_t[ti[di], ni[di]], d_deltas)[0]
+                        bc_loss = F.cross_entropy(d_logits, exe_t[ti[di], ni[di]])
                         loss = loss + tc.bc_coef * bc_loss
-                        if bool(demo.any()):
-                            bc_sum, bc_n = bc_sum + bc_loss.item(), bc_n + 1
+                        bc_sum, bc_n = bc_sum + bc_loss.item(), bc_n + 1
                     if scaler is not None:
                         scaler.scale(loss).backward()
                         for o in opt.optimizers.values():

@@ -122,7 +122,7 @@ def cpu_config() -> RLConfig:
     c = RLConfig()
     m = c.model
     m.d_model, m.n_layers, m.n_heads, m.expert_hidden, m.memory_hidden = 96, 3, 4, 96, 96
-    c.vision.frames, c.vision.patch = 2, 16
+    c.vision.frames, c.vision.patch = 4, 16
     t = c.train
     t.n_envs, t.out_dir, t.total_updates = 16, "checkpoints/rl/memory_cpu", 5000
     t.ppo_minibatches = 4

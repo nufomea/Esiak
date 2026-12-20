@@ -136,7 +136,7 @@ def test_game_model_shapes_and_param_parity():
     m, b = GameModel(cfg.model, cfg.vision), GameModel(base.model, base.vision)
     assert m.num_params() == b.num_params()     # 기억 모델과 비교 모델은 같은 크기
     frames = torch.rand(3, cfg.vision.frames, 3, 64, 64)
-    acts = torch.zeros(3, cfg.vision.frames, dtype=torch.long)
+    acts = torch.zeros(3, cfg.vision.actions, dtype=torch.long)
     prac = torch.tensor([True, False, True])
     long, short = m.init_memory_state(3), m.init_memory_state(3, n_layers=1)
     assert len(short.deltas) == 1
@@ -157,7 +157,7 @@ def _write_inputs(m, B, W=None):
     K = m.vcfg.frames
     shape = (B,) if W is None else (B, W)
     n = B * (W or 1)
-    frames, acts = torch.rand(n, K, 3, 64, 64), torch.zeros(n, K, dtype=torch.long)
+    frames, acts = torch.rand(n, K, 3, 64, 64), torch.zeros(n, m.vcfg.actions, dtype=torch.long)
     with torch.no_grad():
         attn0 = m(frames, acts, torch.zeros(n, dtype=torch.bool), return_attn0=True)[3]
     return (attn0.view(*shape, *attn0.shape[1:]), torch.randint(0, 6, shape), torch.rand(*shape, 3, 64, 64),

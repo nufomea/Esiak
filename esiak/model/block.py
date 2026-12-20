@@ -18,7 +18,7 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.ffn = MoE(cfg)
 
-    def forward(self, x: torch.Tensor, memory_delta: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x))
+    def forward(self, x: torch.Tensor, memory_delta: dict[str, torch.Tensor] | None = None, rope=None) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), rope)
         x = x + self.ffn(self.ffn_norm(x), memory_delta)
         return x
