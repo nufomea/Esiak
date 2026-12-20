@@ -349,7 +349,10 @@ def parse(argv=None):
     classes = (RLConfig, ViTConfig, PongConfig)
     for cls in classes:
         for f in dataclasses.fields(cls):
-            typ = {"int": int, "float": float, "str": str}.get(f.type, f.type) if isinstance(f.type, str) else f.type
+            typ = {"int": int, "float": float, "str": str, "bool": bool}.get(f.type, f.type) \
+                if isinstance(f.type, str) else f.type
+            if typ is bool:
+                typ = lambda v: str(v).lower() in ("1", "true", "yes", "on")  # noqa: E731
             p.add_argument(f"--{f.name}", type=typ, default=f.default)
     a = vars(p.parse_args(argv))
     return tuple(cls(**{f.name: a[f.name] for f in dataclasses.fields(cls)}) for cls in classes)

@@ -138,3 +138,9 @@ def test_curriculum_raises_level(tmp_path):
                   eval_sessions=2, video_sessions=0, curriculum_window=2, curriculum_threshold=0.0)
     hist = train(rc, ViTConfig(d_model=32, n_layers=1, n_heads=2), PongConfig(session_frames=20))
     assert hist["level"] >= 2 and hist["sessions"][0]["level"] == 1
+
+
+def test_cli_parse():
+    from esiak.rl import parse
+    rc, vc, pc = parse(["--curriculum", "false", "--patch", "16", "--opp_period", "3"])
+    assert rc.curriculum is False and vc.patch == 16 and pc.opp_period == 3
