@@ -7,7 +7,30 @@
 > 이전 버전: 게임 강화학습 v1(RGB 3게임, MoE, PPO)은 [`rl-v1` 브랜치](https://github.com/nufomea/Esiak/tree/rl-v1),
 > 작은 언어 모델(SLM) 사전학습은 [`slm` 브랜치](https://github.com/nufomea/Esiak/tree/slm)에 있습니다.
 
-## 현재 단계: 기본 모델 — 일반 ViT 가 네 막대 퐁을 클리어하는가 (PPO)
+## 현재 단계: 미로 탈출 — 기억 없는 기본 모델 (PPO)
+
+기억을 요구하고, 난이도를 조절하기 쉽고, 계산이 적은 환경. 기억 신경망을 붙이기 전에 기본 트랜스포머로 먼저 확인합니다.
+
+### 환경 (`esiak/maze.py`)
+- 64×64 **완전 미로**(무작위 DFS, 고리 없음, 항상 풀림). 시작점·탈출점 무작위, 최단 경로 길이 = 커리큘럼 길이.
+- 관측: 자신을 중심으로 한 **9×9 시야**, 채널 2개(벽, 탈출점). 행동: 상·하·좌·우 중 하나 (벽이면 제자리).
+- 보상: 탈출 +1, 시야에 새로 들어온 칸마다 +0.001, 실제 경로 거리가 세션 최소 기록을 갱신하면 +0.1,
+  직전보다 멀어지면 −0.01, 600 프레임이 되면 실패 −1.
+- 커리큘럼: 경로 길이 10 에서 시작, 최근 200 세션 클리어율 ≥ 0.8 이면 ×1.5 (최대 400).
+
+### 모델 (`esiak/maze_model.py`)
+- 시야 16개 + 행동 16개 = **32 토큰** 트랜스포머 (d 128, 4층). 각 시야가 토큰 1개(MLP), 시간·종류 임베딩.
+- 출력: 행동(4 범주), 가치, 다음 시야 예측(보조 손실).
+
+### 학습 (`esiak/maze_rl.py`, `scripts/maze.py`)
+- PPO. 세션이 끝난 뒤 할인 누적 보상(γ 0.99)을 계산해 목표·이점으로 사용.
+- 기준선: 무작위, 오른손 법칙(벽 따라가기). 출력: `loss.png`, `clear.png`, `clear_frames.png`, `play.gif`(전체 미로 + 모델 시야).
+
+```bash
+python scripts/maze.py --out runs/maze --minutes 15
+```
+
+## 이전 단계: 기본 모델 — 일반 ViT 가 네 막대 퐁을 클리어하는가 (PPO)
 
 기억 신경망을 넣기 전에, 환경과 학습이 제대로 동작하는지 기억 없는 일반 ViT 로 먼저 확인합니다.
 
@@ -110,6 +133,6 @@ python -m pytest -q tests
 `TrainConfig`·`ModelConfig` 의 모든 필드를 `--필드 값` 으로 바꿀 수 있습니다 (예: `--d_model 192 --chunk 16 --momentum 0.9`).
 같은 `--out` 으로 다시 실행하면 이어서 학습합니다. 출력: `ckpt.pt`, `metrics.json`, `curves.png`, `config.json`.
 
-- **Kaggle**: `kaggle/esiak_kaggle.ipynb` → `python kaggle/run.py --stage rl --hours 11` (ViT + PPO),
+- **Kaggle**: `kaggle/esiak_kaggle.ipynb` → `python kaggle/run.py --stage maze --hours 11` (미로, 기본), `--stage rl` (네 막대 퐁),
   `--stage train --model all` (기억 검증 세 모델 동시 학습 후 비교표).
-- **휴대폰(Pydroid 3)**: `main.py` 실행 → ViT + PPO 네 막대 퐁 15분 학습.
+- **휴대폰(Pydroid 3)**: `main.py` 실행 → 미로 탈출 15분 학습.

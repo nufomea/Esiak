@@ -2,7 +2,10 @@
 
 stage
 -----
-rl      : (기본) ViT + PPO 로 네 막대 퐁 클리어 학습.  출력 /kaggle/working/runs/rl/
+maze    : (기본) 트랜스포머 + PPO 로 64×64 미로 탈출 학습 (9×9 시야, 프레임 16 + 행동 16 토큰, 경로 길이 커리큘럼).
+          출력 /kaggle/working/runs/maze/ (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
+          /kaggle/input 에 이전 출력(runs/maze/ckpt.pt)이 있으면 이어서 학습.
+rl      : ViT + PPO 로 네 막대 퐁 클리어 학습.  출력 /kaggle/working/runs/rl/
           (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
           /kaggle/input 에 이전 출력(runs/rl/ckpt.pt)이 있으면 이어서 학습.  --hours 시간이 되면 저장 후 끝.
 train   : (기억 검증용 지도학습) --model memory | nomem | full | all (기본 memory).
@@ -12,9 +15,10 @@ train   : (기억 검증용 지도학습) --model memory | nomem | full | all (�
           출력: /kaggle/working/runs/<모델>/ (ckpt.pt, metrics.json, curves.png, train.log)
 compare : /kaggle/working/runs 의 모든 모델 마지막 평가를 표로 출력 + runs/compare.png (규칙 변경 뒤 적응 곡선)
 
-예) python kaggle/run.py --stage rl --hours 11
+예) python kaggle/run.py --stage maze --hours 11
+    python kaggle/run.py --stage rl --hours 11
     python kaggle/run.py --stage train --model all --hours 11
-그 밖의 인자는 scripts/rl.py (rl) 또는 scripts/train.py (train) 로 전달된다 (예: --d_model 192 --n_layers 4).
+그 밖의 인자는 scripts/maze.py (maze), scripts/rl.py (rl) 또는 scripts/train.py (train) 로 전달된다 (예: --d_model 192 --n_layers 4).
 """
 from __future__ import annotations
 
@@ -57,7 +61,7 @@ def prepare(name: str) -> str:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--stage", default="rl", choices=["rl", "train", "compare"])
+    p.add_argument("--stage", default="maze", choices=["maze", "rl", "train", "compare"])
     p.add_argument("--model", default="memory", choices=[*MODELS, "all"])
     p.add_argument("--hours", type=float, default=11.0)
     a, rest = p.parse_known_args()
@@ -66,8 +70,8 @@ def main() -> None:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "compare.py"), *runs,
                         "--out", os.path.join(RUNS, "compare.png")], check=True)
         return
-    if a.stage == "rl":
-        names, jobs = ["rl"], {"rl": ("rl.py", [])}
+    if a.stage in ("rl", "maze"):
+        names, jobs = [a.stage], {a.stage: (a.stage + ".py", [])}
     else:
         names = list(MODELS) if a.model == "all" else [a.model]
         jobs = {n: ("train.py", MODELS[n]) for n in names}
