@@ -6,10 +6,12 @@
 * 시야: 캐릭터 중심 9×9 (자기 위치는 항상 가운데).  칸 값: 통로 0, 벽 1, 탈출점 2.  미로 바깥은 벽.
 * 키: 상, 하, 좌, 우 중 하나.  벽이면 제자리 (프레임은 지나감).
 * 보상
-    탈출점 도달 +1 (세션 종료, 클리어)
+    탈출점 도달 +1 + 남은 프레임 비율 (600 − 사용 프레임)/600 → 빨리 탈출할수록 최대 2 (세션 종료, 클리어)
     시야에 처음 들어온 미로 안 칸마다 +0.001
     탈출점까지의 길 거리(최단 경로)가 이번 세션 최소 기록을 갱신하면 +0.1
     길 거리가 직전보다 멀어지면 −0.01
+    벽에 부딪혀 제자리면 −0.01
+    매 프레임 −0.001 (새 칸 1칸 공개와 상쇄 → 탐험하거나 탈출로로 가야 이득)
     max_frames(600) 프레임이 지나면 −1 (세션 종료, 실패)
 """
 from __future__ import annotations
@@ -33,6 +35,9 @@ class MazeConfig:
     path_len: int = 10
     max_frames: int = 600
     exit_reward: float = 1.0
+    speed_reward: float = 1.0          # 탈출 시 × 남은 프레임 비율
+    bump_penalty: float = 0.01
+    step_penalty: float = 0.001
     reveal_reward: float = 0.001
     closer_reward: float = 0.1
     farther_penalty: float = 0.01
@@ -166,7 +171,8 @@ class MazeEnv:
         self.frame += 1
         target = self.pos + MOVES[actions]
         cell = self.grid[i, target[:, 0] + VIEW, target[:, 1] + VIEW]
-        self.pos = np.where((cell != WALL)[:, None], target, self.pos)
+        bump = cell == WALL
+        self.pos = np.where(~bump[:, None], target, self.pos)
         d = self.dist[i, self.pos[:, 0], self.pos[:, 1]]
         r = c.reveal_reward * self._reveal(np.ones(self.n, bool))
         r += c.closer_reward * (d < self.best) - c.farther_penalty * (d > self.cur)
@@ -174,7 +180,8 @@ class MazeEnv:
         self.cur = d
         self.won = d == 0
         timeout = (self.frame >= c.max_frames) & ~self.won
-        r += c.exit_reward * self.won - c.timeout_penalty * timeout
+        r += c.exit_reward * self.won - c.timeout_penalty * timeout - c.bump_penalty * bump - c.step_penalty
+        r += c.speed_reward * self.won * (c.max_frames - self.frame) / c.max_frames
         self.done = self.won | timeout
         self.last_frames = self.frame.copy()
         self.reset(self.done)

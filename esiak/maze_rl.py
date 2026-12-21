@@ -1,7 +1,7 @@
 """미로 탈출 PPO (기억 신경망 없음 = 비교 기준선).
 
 * 판 n_envs 개를 동시에 진행하고, 세션이 끝난 판의 기록만 학습에 쓴다.  세션이 끝나면 각 프레임의 할인 누적 보상
-  G_t = r_t + γ r_{t+1} + … (γ = 0.99, 세션 끝에서 끊음) 을 계산해 저장하고, 끝난 세션의 프레임이 batch 개 이상
+  G_t = r_t + γ r_{t+1} + … (γ = 0.97, 세션 끝에서 끊음) 을 계산해 저장하고, 끝난 세션의 프레임이 batch 개 이상
   모이면 PPO 로 갱신한다 (이점 = G − 가치, 가치 목표 = G).
 * 보조 손실: 누른 키에 따른 다음 시야 예측 (BCE, 세션 마지막 프레임 제외).
 * 커리큘럼: 시작점→탈출점 경로 길이 path_len 에서 시작, 현재 길이의 최근 curriculum_window 세션 클리어율이
@@ -30,7 +30,7 @@ class TrainConfig:
     out: str = "runs/maze"
     n_envs: int = 64
     batch: int = 8192           # 끝난 세션의 프레임이 이만큼 모이면 갱신
-    gamma: float = 0.99
+    gamma: float = 0.97
     clip: float = 0.2
     epochs: int = 4
     minibatch: int = 1024

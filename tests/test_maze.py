@@ -32,7 +32,7 @@ def test_step_rewards_and_wall_block():
                if env.grid[0, y + dy + VIEW, x + dx + VIEW] == WALL]
     if blocked:
         r = env.step(np.array([blocked[0]]))
-        assert (env.pos[0] == (y, x)).all() and np.isclose(r[0], 0.0)
+        assert (env.pos[0] == (y, x)).all() and np.isclose(r[0], -0.011)
     # 탈출점 쪽으로 한 칸 → 최소 기록 갱신 +0.1 (+ 새로 보인 칸)
     d0 = env.cur[0]
     for k, (dy, dx) in enumerate(((-1, 0), (1, 0), (0, -1), (0, 1))):
@@ -47,10 +47,10 @@ def test_step_rewards_and_wall_block():
         if 0 <= ny < 64 and 0 <= nx < 64 and env.dist[0, ny, nx] == env.cur[0] + 1:
             back = k
             r = env.step(np.array([k]))
-            assert np.isclose(r[0], -0.01, atol=1e-3)
+            assert np.isclose(r[0], -0.011, atol=1e-3)
             fwd = {UP: DOWN, DOWN: UP, LEFT: RIGHT, RIGHT: LEFT}[back]
             r = env.step(np.array([fwd]))
-            assert np.isclose(r[0], 0.0)
+            assert np.isclose(r[0], -0.001)
             break
 
 
@@ -60,7 +60,7 @@ def test_exit_and_timeout():
         ny, nx = env.pos[0] + (dy, dx)
         if 0 <= ny < 64 and 0 <= nx < 64 and env.dist[0, ny, nx] == 0:
             r = env.step(np.array([k]))
-            assert env.done[0] and env.won[0] and r[0] >= 1.1 - 1e-6
+            assert env.done[0] and env.won[0] and r[0] >= 1.1 + 599 / 600 - 0.001 - 1e-5
             break
     env = MazeEnv(1, np.random.default_rng(2), MazeConfig(path_len=30, max_frames=3))
     for _ in range(3):
