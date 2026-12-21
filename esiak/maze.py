@@ -11,6 +11,7 @@
     탈출점까지의 길 거리(최단 경로)가 이번 세션 최소 기록을 갱신하면 +0.1
     길 거리가 직전보다 멀어지면 −0.01
     벽에 부딪혀 제자리면 −0.01
+    이미 지나온 칸으로 이동하면 −0.005 (앞뒤 반복 방지, 탐험 유도)
     매 프레임 −0.001 (새 칸 1칸 공개와 상쇄 → 탐험하거나 탈출로로 가야 이득)
     max_frames(600) 프레임이 지나면 −1 (세션 종료, 실패)
 """
@@ -37,6 +38,7 @@ class MazeConfig:
     exit_reward: float = 1.0
     speed_reward: float = 1.0          # 탈출 시 × 남은 프레임 비율
     bump_penalty: float = 0.01
+    revisit_penalty: float = 0.005
     step_penalty: float = 0.001
     reveal_reward: float = 0.001
     closer_reward: float = 0.1
@@ -174,7 +176,8 @@ class MazeEnv:
         bump = cell == WALL
         self.pos = np.where(~bump[:, None], target, self.pos)
         d = self.dist[i, self.pos[:, 0], self.pos[:, 1]]
-        r = c.reveal_reward * self._reveal(np.ones(self.n, bool))
+        revisit = ~bump & (self.visits[i, self.pos[:, 0], self.pos[:, 1]] > 0)
+        r = -c.revisit_penalty * revisit + c.reveal_reward * self._reveal(np.ones(self.n, bool))
         r += c.closer_reward * (d < self.best) - c.farther_penalty * (d > self.cur)
         self.best = np.minimum(self.best, d)
         self.cur = d

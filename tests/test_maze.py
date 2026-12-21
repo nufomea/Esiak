@@ -47,10 +47,10 @@ def test_step_rewards_and_wall_block():
         if 0 <= ny < 64 and 0 <= nx < 64 and env.dist[0, ny, nx] == env.cur[0] + 1:
             back = k
             r = env.step(np.array([k]))
-            assert np.isclose(r[0], -0.011, atol=1e-3)
+            assert np.isclose(r[0], -0.016, atol=1e-3)          # 멀어짐 + 재방문 + 프레임
             fwd = {UP: DOWN, DOWN: UP, LEFT: RIGHT, RIGHT: LEFT}[back]
             r = env.step(np.array([fwd]))
-            assert np.isclose(r[0], -0.001)
+            assert np.isclose(r[0], -0.006)                     # 재방문 + 프레임
             break
 
 

@@ -32,7 +32,7 @@ class TrainConfig:
     batch: int = 8192           # 끝난 세션의 프레임이 이만큼 모이면 갱신
     gamma: float = 0.97
     clip: float = 0.2
-    epochs: int = 4
+    epochs: int = 2
     minibatch: int = 1024
     lr: float = 3e-4
     ent_coef: float = 0.003

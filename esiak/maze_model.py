@@ -24,8 +24,8 @@ ACT_DIM = N_ACTIONS + 1
 class MazeModelConfig:
     frames: int = 16
     actions: int = 16
-    d_model: int = 128
-    n_layers: int = 4
+    d_model: int = 64
+    n_layers: int = 3
     n_heads: int = 4
     mlp_mult: int = 4
 
