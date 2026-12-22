@@ -6,6 +6,7 @@
 * 보조 손실: 누른 키에 따른 다음 시야 예측 (BCE, 세션 마지막 프레임 제외).
 * 커리큘럼: 시작점→탈출점 경로 길이 path_len 에서 시작, 현재 길이의 최근 curriculum_window 세션 클리어율이
   curriculum_threshold 이상이면 ×curriculum_factor (최대 max_path_len).  평가는 현재 길이로.
+* 학습 중 행동은 정책 확률 그대로 샘플링, 평가·영상은 top-p(0.9) 샘플링 (확률 상위 90% 안에서만 뽑음).
 * 출력: loss.png, clear.png, clear_frames.png, play.gif (플레이 영상), metrics.json, ckpt.pt
 """
 from __future__ import annotations
@@ -46,6 +47,7 @@ class TrainConfig:
     max_path_len: int = 400
     minutes: float = 15.0
     updates: int = 0
+    top_p: float = 0.9          # 평가·영상의 top-p 샘플링
     eval_every: int = 10
     eval_sessions: int = 64
     bin_sessions: int = 100
@@ -84,15 +86,26 @@ class History:
         return torch.from_numpy(self.obs.copy()), torch.from_numpy(self.act.copy())
 
 
+def top_p_sample(logits: torch.Tensor, p: float, gen: torch.Generator | None = None) -> torch.Tensor:
+    """확률이 큰 행동부터 누적 확률이 p 에 이를 때까지만 남기고 (최소 1개) 그 안에서 다시 정규화해 샘플링."""
+    probs = torch.softmax(logits, -1)
+    sp, si = probs.sort(-1, descending=True)
+    keep = (sp.cumsum(-1) - sp) < p
+    sp = sp * keep
+    k = torch.multinomial(sp / sp.sum(-1, keepdim=True), 1, generator=gen).squeeze(1)
+    return si.gather(1, k[:, None]).squeeze(1)
+
+
 def run_policy(model: MazeNet | None, mc: MazeConfig, n: int, seed: int, policy: str = "model",
-               video_sessions: int = 0):
-    """각 판에서 세션 하나씩 (model 은 탐욕).  video_sessions > 0 이면 판 0 에서 그만큼 세션을 이어 영상 프레임 수집."""
+               video_sessions: int = 0, top_p: float = 0.9):
+    """각 판에서 세션 하나씩 (model 은 top-p 샘플링).  video_sessions > 0 이면 판 0 에서 그만큼 세션을 이어 영상 프레임 수집."""
     env = MazeEnv(n, np.random.default_rng(seed), mc)
     mcfg = model.cfg if model is not None else MazeModelConfig()
     hist = History(n, mcfg.frames, mcfg.actions)
     hist.reset(np.ones(n, bool), env.obs())
     rng = np.random.default_rng(seed + 1)
     heading = np.zeros(n, np.int64)
+    gen = torch.Generator().manual_seed(seed)
     active = np.ones(n, bool)
     won, frames, ret = np.zeros(n, bool), np.zeros(n), np.zeros(n)
     video, sess, total = [], 0, 0.0
@@ -100,7 +113,7 @@ def run_policy(model: MazeNet | None, mc: MazeConfig, n: int, seed: int, policy:
         if policy == "model":
             with torch.no_grad():
                 logits, _, _ = model(*hist.tensors())
-            keys = logits.argmax(-1).numpy()
+            keys = top_p_sample(logits, top_p, gen).numpy()
         elif policy == "random":
             keys = rng.integers(0, N_ACTIONS, n)
         else:
@@ -128,6 +141,8 @@ def snapshot(env: MazeEnv, sess: int, total: float) -> dict:
     S, P = env.cfg.size, VIEW
     return {"grid": env.grid[0, P:P + S, P:P + S].copy(), "seen": env.seen[0, P:P + S, P:P + S].copy(),
             "visits": env.visits[0].copy(), "pos": env.pos[0].copy(), "frame": int(env.frame[0]),
+            "limit": int(env.limit[0]), "hint": bool(env.hint[0]), "view": env.obs()[0],
+            "dead": env.dead[0, P:P + S, P:P + S].copy(), "route": env.route[0, P:P + S, P:P + S].copy(),
             "sess": sess, "total": total, "dist": int(env.cur[0]), "start": int(env.start_dist[0])}
 
 
@@ -187,7 +202,7 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
 
     def do_eval():
         r = {"update": update, "frames": frames_seen, "sessions": len(history["sessions"]),
-             **run_policy(model, level_cfg(), tc.eval_sessions, 777)}
+             **run_policy(model, level_cfg(), tc.eval_sessions, 777, top_p=tc.top_p)}
         history["eval"].append(r)
         print(f"[eval] update {update}  길이 {r['path_len']}  클리어 {r['clear']:.2f}"
               f"  클리어 프레임 {r['clear_frames']:.0f}  보상 {r['return']:.2f}", flush=True)
@@ -303,7 +318,7 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
         do_eval()
     save()
     if tc.video_sessions:
-        _, video = run_policy(model, level_cfg(), 1, 4242, video_sessions=tc.video_sessions)
+        _, video = run_policy(model, level_cfg(), 1, 4242, video_sessions=tc.video_sessions, top_p=tc.top_p)
         save_video(video, os.path.join(tc.out, "play.gif"))
         print(f"[maze] 플레이 영상 저장: {os.path.join(tc.out, 'play.gif')} ({len(video)} 프레임)", flush=True)
     return history
@@ -324,7 +339,7 @@ def plot(history: dict, tc: TrainConfig) -> None:
     ev = history["eval"]
     base = history["baselines"]
     clear = {f"train (per {b} sessions)": [(x, np.mean([s["clear"] for s in g])) for x, g in zip(xs, bins)],
-             "eval (greedy)": [(r["sessions"], r["clear"]) for r in ev],
+             f"eval (top-p {tc.top_p})": [(r["sessions"], r["clear"]) for r in ev],
              "wall follower": [(r["sessions"], base.get(str(r["path_len"]), {}).get("wall_follower", {})
                                 .get("clear", float("nan"))) for r in ev],
              "random": [(r["sessions"], base.get(str(r["path_len"]), {}).get("random", {}).get("clear", float("nan")))
@@ -333,7 +348,7 @@ def plot(history: dict, tc: TrainConfig) -> None:
     line_plot(clear, os.path.join(out, "clear.png"), title="clear rate", xlabel="sessions")
     cf = {f"train (per {b} sessions)": [(x, float(np.mean([s["frames"] for s in g if s["clear"]])))
                                         for x, g in zip(xs, bins) if any(s["clear"] for s in g)],
-          "eval (greedy)": [(r["sessions"], r["clear_frames"]) for r in ev],
+          f"eval (top-p {tc.top_p})": [(r["sessions"], r["clear_frames"]) for r in ev],
           "shortest path": [(x, g[-1]["level"]) for x, g in zip(xs, bins)]}
     line_plot(cf, os.path.join(out, "clear_frames.png"), title="frames to escape (cleared sessions)",
               xlabel="sessions")
@@ -350,18 +365,24 @@ def save_video(video: list, path: str, scale: int = 5, fps: int = 20, max_frames
         rgb = np.full((S, S, 3), 35, np.uint8)                        # 아직 못 본 곳
         rgb[seen & (g == 1)] = (170, 170, 170)                        # 본 벽
         rgb[seen & (g != 1)] = (0, 0, 0)                              # 본 통로
-        rgb[(visits > 0) & (g != 1)] = (30, 60, 130)                  # 지나간 칸
+        if s["hint"]:
+            rgb[s["dead"]] = (90, 30, 30)                             # 막다른 길
+            rgb[(visits > 0) & (g != 1) & ~s["dead"]] = (30, 60, 130) # 지나간 칸
+            rgb[s["route"]] = (220, 200, 40)                          # 탈출로
+        else:
+            rgb[(visits > 0) & (g != 1)] = (30, 60, 130)
         rgb[g == 2] = (40, 200, 60)                                   # 탈출점 (항상 표시)
         y, x = s["pos"]
         rgb[y, x] = (230, 40, 40)
         big = Image.fromarray(rgb).resize((S * scale, S * scale), Image.NEAREST)
         w = 2 * VIEW + 1
-        pad = np.full((S + 2 * VIEW, S + 2 * VIEW), 1, np.uint8)
-        pad[VIEW:VIEW + S, VIEW:VIEW + S] = g
-        win = pad[y:y + w, x:x + w]
+        v = s["view"].astype(bool)                                    # 모델 입력 그대로: 벽, 탈출점, 지나온 길, 막다른 길, 탈출로
         vr = np.zeros((w, w, 3), np.uint8)
-        vr[win == 1] = (170, 170, 170)
-        vr[win == 2] = (40, 200, 60)
+        vr[v[2]] = (30, 60, 130)
+        vr[v[3]] = (90, 30, 30)
+        vr[v[4]] = (220, 200, 40)
+        vr[v[0]] = (170, 170, 170)
+        vr[v[1]] = (40, 200, 60)
         vr[VIEW, VIEW] = (230, 40, 40)
         vs = 12
         view = Image.fromarray(vr).resize((w * vs, w * vs), Image.NEAREST)
@@ -370,10 +391,10 @@ def save_video(video: list, path: str, scale: int = 5, fps: int = 20, max_frames
         canvas.paste(big, (0, 30))
         canvas.paste(view, (S * scale + 15, 50))
         d = ImageDraw.Draw(canvas)
-        d.text((4, 3), f"session {s['sess'] + 1}  frame {s['frame']}/600  path {s['dist']}/{s['start']}", fill=(255,) * 3)
+        d.text((4, 3), f"session {s['sess'] + 1}  frame {s['frame']}/{s['limit']}  path {s['dist']}/{s['start']}", fill=(255,) * 3)
         d.text((4, 16), f"reward {s['total']:+.2f}", fill=(200,) * 3)
         d.text((S * scale + 15, 32), "model view", fill=(200,) * 3)
-        imgs.append(canvas.convert("P", palette=Image.ADAPTIVE, colors=16))
+        imgs.append(canvas.convert("P", palette=Image.ADAPTIVE, colors=32))
     if imgs:
         imgs[0].save(path, save_all=True, append_images=imgs[1:], duration=int(1000 / fps), loop=0, optimize=True)
 
