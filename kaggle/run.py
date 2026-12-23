@@ -3,8 +3,8 @@
 stage
 -----
 maze    : (기본) 트랜스포머 + PPO 로 64×64 미로 탈출 학습 (9×9 시야, 프레임 16 + 행동 16 토큰, 경로 길이 커리큘럼).
-          출력 /kaggle/working/runs/maze/ (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
-          /kaggle/input 에 이전 출력(runs/maze/ckpt.pt)이 있으면 이어서 학습.
+          출력 /kaggle/working/runs/maze4/ (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
+          /kaggle/input 에 이전 출력(runs/maze4/ckpt.pt)이 있으면 이어서 학습.
 rl      : ViT + PPO 로 네 막대 퐁 클리어 학습.  출력 /kaggle/working/runs/rl/
           (ckpt.pt, metrics.json, loss.png, clear.png, clear_frames.png, play.gif, train.log).
           /kaggle/input 에 이전 출력(runs/rl/ckpt.pt)이 있으면 이어서 학습.  --hours 시간이 되면 저장 후 끝.
@@ -71,7 +71,8 @@ def main() -> None:
                         "--out", os.path.join(RUNS, "compare.png")], check=True)
         return
     if a.stage in ("rl", "maze"):
-        names, jobs = [a.stage], {a.stage: (a.stage + ".py", [])}
+        name = "maze4" if a.stage == "maze" else a.stage  # 4채널 결과를 기존 5채널 결과와 분리
+        names, jobs = [name], {name: (a.stage + ".py", [])}
     else:
         names = list(MODELS) if a.model == "all" else [a.model]
         jobs = {n: ("train.py", MODELS[n]) for n in names}

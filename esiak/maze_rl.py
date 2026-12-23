@@ -28,7 +28,7 @@ from .plot import line_plot
 
 @dataclasses.dataclass
 class TrainConfig:
-    out: str = "runs/maze"
+    out: str = "runs/maze4"
     n_envs: int = 64
     batch: int = 8192           # 끝난 세션의 프레임이 이만큼 모이면 갱신
     gamma: float = 0.97
@@ -142,7 +142,7 @@ def snapshot(env: MazeEnv, sess: int, total: float) -> dict:
     return {"grid": env.grid[0, P:P + S, P:P + S].copy(), "seen": env.seen[0, P:P + S, P:P + S].copy(),
             "visits": env.visits[0].copy(), "pos": env.pos[0].copy(), "frame": int(env.frame[0]),
             "limit": int(env.limit[0]), "hint": bool(env.hint[0]), "view": env.obs()[0],
-            "dead": env.dead[0, P:P + S, P:P + S].copy(), "route": env.route[0, P:P + S, P:P + S].copy(),
+            "route": env.route[0, P:P + S, P:P + S].copy(),
             "sess": sess, "total": total, "dist": int(env.cur[0]), "start": int(env.start_dist[0])}
 
 
@@ -158,6 +158,8 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
     history = {"train": [], "sessions": [], "eval": [], "baselines": {}, "level": mc.path_len}
     if os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ck["model"]["obs_in.0.weight"].shape[1] != OBS_DIM:
+            raise ValueError("미로 관측 채널 수가 다른 체크포인트입니다. 기존 결과를 보존하려면 새 --out 을 사용하세요.")
         if ck["model_config"] == mcfg.to_dict():
             model.load_state_dict(ck["model"])
             opt.load_state_dict(ck["opt"])
@@ -365,22 +367,18 @@ def save_video(video: list, path: str, scale: int = 5, fps: int = 20, max_frames
         rgb = np.full((S, S, 3), 35, np.uint8)                        # 아직 못 본 곳
         rgb[seen & (g == 1)] = (170, 170, 170)                        # 본 벽
         rgb[seen & (g != 1)] = (0, 0, 0)                              # 본 통로
+        rgb[(visits > 0) & (g != 1)] = (30, 60, 130)                 # 지나간 칸
         if s["hint"]:
-            rgb[s["dead"]] = (90, 30, 30)                             # 막다른 길
-            rgb[(visits > 0) & (g != 1) & ~s["dead"]] = (30, 60, 130) # 지나간 칸
             rgb[s["route"]] = (220, 200, 40)                          # 탈출로
-        else:
-            rgb[(visits > 0) & (g != 1)] = (30, 60, 130)
         rgb[g == 2] = (40, 200, 60)                                   # 탈출점 (항상 표시)
         y, x = s["pos"]
         rgb[y, x] = (230, 40, 40)
         big = Image.fromarray(rgb).resize((S * scale, S * scale), Image.NEAREST)
         w = 2 * VIEW + 1
-        v = s["view"].astype(bool)                                    # 모델 입력 그대로: 벽, 탈출점, 지나온 길, 막다른 길, 탈출로
+        v = s["view"].astype(bool)                                    # 모델 입력 그대로: 벽, 탈출점, 지나온 길, 탈출로
         vr = np.zeros((w, w, 3), np.uint8)
         vr[v[2]] = (30, 60, 130)
-        vr[v[3]] = (90, 30, 30)
-        vr[v[4]] = (220, 200, 40)
+        vr[v[3]] = (220, 200, 40)
         vr[v[0]] = (170, 170, 170)
         vr[v[1]] = (40, 200, 60)
         vr[VIEW, VIEW] = (230, 40, 40)

@@ -4,10 +4,9 @@
   통로 칸 = 홀수 좌표 격자(32×32) + 그 사이를 뚫은 칸.  무작위 깊이 우선 탐색으로 만든다.
 * 시작점·탈출점: 무작위 통로 칸 두 개, 두 점 사이 최단 경로 길이가 path_len 에 가장 가깝게 (난이도 = 경로 길이).
 * 시야: 캐릭터 중심 9×9 (자기 위치는 항상 가운데).  미로 바깥은 벽.
-* 관측 채널 5개 (9×9): [벽, 탈출점, 지나온 길, 막다른 길, 탈출로].  뒤의 셋은 안내 표시로, 모델이 지나가며
+* 관측 채널 4개 (9×9): [벽, 탈출점, 지나온 길, 탈출로].  뒤의 둘은 안내 표시로, 모델이 지나가며
   시야로 밝혀낸 정보만으로 계산한다 (아직 못 본 칸은 열려 있다고 가정).  안내가 꺼진 세션(hint_prob)은 0.
     지나온 길: 한 번이라도 서 있었던 칸.
-    막다른 길: 본 칸 중 세 면이 (본 벽 또는 막다른 칸) 인 통로 칸을 반복해서 채움 → 막힌 가지 전체.
     탈출로: 탈출점을 본 적이 있고, 현재 위치에서 탈출점까지의 길이 모두 본 칸이면 그 길 (완전 미로라 길은 하나).
 * 키: 상, 하, 좌, 우 중 하나.  벽이면 제자리 (프레임은 지나감).
 * 보상 (최종 결과만): 탈출 +1, 실패 −1.  최대 프레임 = 시작점→탈출점 최단 거리 × frame_mult(3).
@@ -24,7 +23,7 @@ N_ACTIONS = 4
 MOVES = np.array([[-1, 0], [1, 0], [0, -1], [0, 1]])   # (dy, dx)
 FLOOR, WALL, EXIT = 0, 1, 2
 VIEW = 4                                              # 시야 반경 → 9×9
-N_CHANNELS = 5                                        # 벽, 탈출점, 지나온 길, 막다른 길, 탈출로
+N_CHANNELS = 4                                        # 벽, 탈출점, 지나온 길, 탈출로
 VIEW_DIM = N_CHANNELS * (2 * VIEW + 1) ** 2
 
 
@@ -120,7 +119,6 @@ class MazeEnv:
         self.toward = np.zeros((n, S, S), np.int8)
         self.seen = np.ones((n, T, T), bool)                  # 바깥은 이미 본 벽
         self.visits = np.zeros((n, S, S), np.int32)
-        self.dead = np.zeros((n, T, T), bool)
         self.route = np.zeros((n, T, T), bool)
         self.hint = np.ones(n, bool)
         self.pos = np.zeros((n, 2), np.int64)
@@ -145,7 +143,6 @@ class MazeEnv:
             self.seen[i] = True
             self.seen[i, P:P + S, P:P + S] = False
             self.visits[i] = 0
-            self.dead[i] = False
             self.route[i] = False
             self.hint[i] = self.rng.random() < self.cfg.hint_prob
             self.pos[i], self.exit[i] = s, e
@@ -175,23 +172,10 @@ class MazeEnv:
         self._update_hints(idx)
 
     def _update_hints(self, idx: np.ndarray) -> None:
-        """막다른 길(아는 정보로 확실한 것만)과 탈출로 갱신.  막다른 칸은 정보가 늘수록 늘기만 한다."""
+        """본 칸만으로 이어지는 탈출로 갱신."""
         idx = idx[self.hint[idx]]
         if len(idx) == 0:
             return
-        seen, grid, dead = self.seen[idx], self.grid[idx], self.dead[idx]
-        cand = seen & (grid == FLOOR)                 # 탈출점은 막다른 칸이 아님
-        known_wall = seen & (grid == WALL)
-        while True:
-            blocked = known_wall | dead
-            nb = np.zeros(blocked.shape, np.int8)
-            nb[:, 1:-1, 1:-1] = (blocked[:, :-2, 1:-1].astype(np.int8) + blocked[:, 2:, 1:-1]
-                                 + blocked[:, 1:-1, :-2] + blocked[:, 1:-1, 2:])
-            new = cand & ~dead & (nb >= 3)
-            if not new.any():
-                break
-            dead |= new
-        self.dead[idx] = dead
         P = VIEW
         for j in idx:
             self.route[j] = False
@@ -209,14 +193,14 @@ class MazeEnv:
                 self.route[j, cy, cx] = True
 
     def obs(self) -> np.ndarray:
-        """(n, 5, 9, 9) uint8: [벽, 탈출점, 지나온 길, 막다른 길, 탈출로]."""
+        """(n, 4, 9, 9) uint8: [벽, 탈출점, 지나온 길, 탈출로]."""
         i = np.arange(self.n)
         S, P = self.cfg.size, VIEW
         win = self._window(self.grid, i)
         vis = np.zeros(self.seen.shape, bool)
         vis[:, P:P + S, P:P + S] = self.visits > 0
         h = self.hint[:, None, None]
-        return np.stack([win == WALL, win == EXIT, self._window(vis, i) & h, self._window(self.dead, i) & h,
+        return np.stack([win == WALL, win == EXIT, self._window(vis, i) & h,
                          self._window(self.route, i) & h], 1).astype(np.uint8)
 
     def step(self, actions: np.ndarray) -> np.ndarray:

@@ -1,6 +1,6 @@
 """미로 모델 (기억 신경망 없음 = 비교 기준선): 시야 토큰 16개 + 행동 토큰 16개 = 32 토큰.
 
-시야 토큰: 9×9 시야 하나 = 토큰 하나 (벽·탈출점·지나온 길·막다른 길·탈출로 5채널 펼침 405 + "기록 없음" 1 → MLP).
+시야 토큰: 9×9 시야 하나 = 토큰 하나 (벽·탈출점·지나온 길·탈출로 4채널 펼침 324 + "기록 없음" 1 → MLP).
 행동 토큰: 상·하·좌·우 원핫 + "기록 없음" 1 → 선형 투영.
 시간 임베딩: 시야 o_{t−i} 는 시간 i (i = 0…15), 그 시야를 보고 누른 키 a_{t−i} 도 시간 i (i = 1…16).
 종류 임베딩(시야/행동).  마스크 없는 트랜스포머.  출력은 현재 시야 토큰(시간 0)에서:
@@ -69,7 +69,7 @@ class MazeNet(nn.Module):
         self.register_buffer("act_time", torch.arange(cfg.actions, 0, -1), persistent=False)
 
     def forward(self, obs: torch.Tensor, acts: torch.Tensor):
-        """obs (B, 16, 406), acts (B, 16, 5) (오래된 것 → 최근) → (로짓 (B, 4), 가치 (B,), 은닉 (B, D))."""
+        """obs (B, 16, 325), acts (B, 16, 5) (오래된 것 → 최근) → (로짓 (B, 4), 가치 (B,), 은닉 (B, D))."""
         o = self.obs_in(obs.float()) + self.time(self.obs_time) + self.kind.weight[0]
         a = self.act_in(acts.float()) + self.time(self.act_time) + self.kind.weight[1]
         h = torch.cat([o, a], 1)
