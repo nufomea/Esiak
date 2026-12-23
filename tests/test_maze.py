@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from esiak.maze import (EXIT, FLOOR, MOVES, UP, VIEW, VIEW_DIM, WALL, MazeConfig, MazeEnv, bfs, generate_maze,
@@ -58,31 +59,19 @@ def test_hints_only_from_revealed_info():
     env = MazeEnv(16, np.random.default_rng(3), MazeConfig(path_len=8, frame_mult=50))
     rng = np.random.default_rng(0)
     P = VIEW
-    saw_route = saw_dead = False
+    saw_route = False
     for _ in range(120):
         env.step(rng.integers(0, 4, 16))
         o = env.obs()
-        assert o.shape == (16, 5, 9, 9) and o[:, 2, VIEW, VIEW].all()          # 지금 칸은 지나온 길
-        assert not (env.dead & ~env.seen).any()                               # 못 본 칸은 표시 안 함
+        assert o.shape == (16, 4, 9, 9) and o[:, 2, VIEW, VIEW].all()          # 지금 칸은 지나온 길
         assert not (env.route & ~env.seen).any()
-        saw_dead |= bool(env.dead.any())
+        assert np.array_equal(o[:, 3], env._window(env.route, np.arange(16)))
         for j in range(16):
             ey, ex = env.exit[j]
-            assert not env.dead[j, ey + P, ex + P]
             if env.route[j].any():
                 saw_route = True
                 assert env.seen[j, ey + P, ex + P] and env.route[j].sum() == env.cur[j] + 1
-            # 탈출점까지의 길 위 막다른 표시는 지금 서 있는 막힌 가지(앞부분)에만
-            y, x = env.pos[j]
-            flags = []
-            while (y, x) != (ey, ex):
-                flags.append(env.dead[j, y + P, x + P])
-                k = env.toward[j, y, x]
-                y, x = y + MOVES[k, 0], x + MOVES[k, 1]
-            f = np.array(flags, bool)
-            if (~f).any():
-                assert not f[int(np.argmax(~f)):].any()
-    assert saw_route and saw_dead
+    assert saw_route
 
 
 def test_hint_off():
@@ -98,8 +87,9 @@ def test_top_p():
 
 
 def test_history_and_model():
+    assert OBS_DIM == 325 and VIEW_DIM == 324
     h = History(2, 16, 16)
-    v = np.ones((2, 5, 9, 9), np.uint8)
+    v = np.ones((2, 4, 9, 9), np.uint8)
     h.reset(np.ones(2, bool), v)
     assert h.obs[0, :-1, -1].all() and h.obs[0, -1, -1] == 0 and h.act[0, :, -1].all()
     h.push(v * 0, np.array([2, 3]), np.array([False, True]))
@@ -119,3 +109,14 @@ def test_train_outputs_and_curriculum(tmp_path):
     assert hist["level"] > 4 and hist["sessions"]
     tc2, mc2, mz2 = parse(["--curriculum", "false", "--path_len", "20", "--d_model", "64", "--hint_prob", "0.5"])
     assert tc2.curriculum is False and mz2.path_len == 20 and mc2.d_model == 64 and mz2.hint_prob == 0.5
+
+
+def test_old_maze_checkpoint_preserved(tmp_path):
+    # 5채널 체크포인트를 4채널 모델로 잘못 읽거나 덮어쓰지 않는다.
+    ckpt = tmp_path / "ckpt.pt"
+    mc = MazeModelConfig(d_model=32, n_layers=1, n_heads=2)
+    torch.save({"model_config": mc.to_dict(), "model": {"obs_in.0.weight": torch.zeros(32, 406)}}, ckpt)
+    old = ckpt.read_bytes()
+    with pytest.raises(ValueError, match="관측 채널"):
+        train(TrainConfig(out=str(tmp_path)), mc, MazeConfig())
+    assert ckpt.read_bytes() == old
