@@ -1,8 +1,9 @@
-"""미로 탈출 PPO (기억 신경망 없음 = 비교 기준선).
+"""미로 탈출 PPO (일반 Transformer 및 ANP 비교).
 
 * 판 n_envs 개를 동시에 진행하고, 세션이 끝난 판의 기록만 학습에 쓴다.  세션이 끝나면 각 프레임의 할인 누적 보상
   G_t = r_t + γ r_{t+1} + … (γ = 0.97, 세션 끝에서 끊음) 을 계산해 저장하고, 끝난 세션의 프레임이 batch 개 이상
   모이면 PPO 로 갱신한다 (이점 = G − 가치, 가치 목표 = G).
+* sequence_training: 고정 rollout 프레임 예산으로 완료 세션만 시간 순서대로 재현한다. 미완료 세션은 갱신 전에 종료하고 새로 시작한다.
 * 보조 손실: 누른 키에 따른 다음 시야 예측 (BCE, 세션 마지막 프레임 제외).
 * 커리큘럼: 시작점→탈출점 경로 길이 path_len 에서 시작, 현재 길이의 최근 curriculum_window 세션 클리어율이
   curriculum_threshold 이상이면 ×curriculum_factor (최대 max_path_len).  평가는 현재 길이로.
@@ -54,6 +55,8 @@ class TrainConfig:
     video_sessions: int = 3
     threads: int = 0
     seed: int = 0
+    sequence_training: bool = False  # 같은 정책으로 수집한 완료 세션을 순서대로 학습
+    eval_seed: int = 777
 
 
 class History:
@@ -108,11 +111,13 @@ def run_policy(model: MazeNet | None, mc: MazeConfig, n: int, seed: int, policy:
     gen = torch.Generator().manual_seed(seed)
     active = np.ones(n, bool)
     won, frames, ret = np.zeros(n, bool), np.zeros(n), np.zeros(n)
+    start_dist = env.start_dist.copy()
     video, sess, total = [], 0, 0.0
+    state = None
     while active.any() or (video_sessions and sess < video_sessions):
         if policy == "model":
             with torch.no_grad():
-                logits, _, _ = model(*hist.tensors())
+                logits, _, _, state = model.step(*hist.tensors(), state)
             keys = top_p_sample(logits, top_p, gen).numpy()
         elif policy == "random":
             keys = rng.integers(0, N_ACTIONS, n)
@@ -132,8 +137,11 @@ def run_policy(model: MazeNet | None, mc: MazeConfig, n: int, seed: int, policy:
             heading[0] = 0
         active &= ~env.done
         hist.push(env.obs(), keys, env.done)
+        if model is not None:
+            state = model.reset_state(state, torch.from_numpy(env.done))
     res = {"clear": float(won.mean()), "clear_frames": float(frames[won].mean()) if won.any() else float("nan"),
-           "return": float(ret.mean()), "path_len": mc.path_len}
+           "return": float(ret.mean()), "path_len": mc.path_len,
+           "spl": float((won * start_dist / np.maximum(frames, start_dist)).mean())}
     return (res, video) if video_sessions else res
 
 
@@ -146,7 +154,36 @@ def snapshot(env: MazeEnv, sess: int, total: float) -> dict:
             "sess": sess, "total": total, "dist": int(env.cur[0]), "start": int(env.start_dist[0])}
 
 
+def episode_batches(lengths: list[int], minibatch: int, shuffle: bool = True):
+    """완료 세션을 섞되 각 세션 내부의 시간 순서는 보존한다.
+    세션 단위로 묶고 마지막에 -1 로 패딩한 (B, T) 인덱스를 반환한다.
+    """
+    offsets = np.cumsum([0, *lengths])
+    order = torch.randperm(len(lengths)).tolist() if shuffle else list(range(len(lengths)))
+    group, count = [], 0
+    for i in order:
+        if group and count + lengths[i] > minibatch:
+            yield torch.nn.utils.rnn.pad_sequence(group, batch_first=True, padding_value=-1)
+            group, count = [], 0
+        group.append(torch.arange(offsets[i], offsets[i + 1]))
+        count += lengths[i]
+    if group:
+        yield torch.nn.utils.rnn.pad_sequence(group, batch_first=True, padding_value=-1)
+
+
+def ordered_forward(model, bo, ba, padded):
+    valid = padded >= 0
+    idx = padded[valid]
+    safe = padded.clamp(min=0)
+    lg, val, h = model.replay(bo[safe], ba[safe], valid)
+    return idx, lg, val, h
+
+
 def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
+    if mcfg.memory_mode != "none" and not tc.sequence_training:
+        raise ValueError("ANP/기록 없음 비교에는 --sequence_training true 가 필요합니다.")
+    if tc.sequence_training and (tc.batch < tc.n_envs or tc.batch % tc.n_envs):
+        raise ValueError("순서 학습의 batch 는 n_envs 의 양의 배수여야 합니다.")
     if tc.threads:
         torch.set_num_threads(tc.threads)
     torch.manual_seed(tc.seed)
@@ -160,13 +197,15 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if ck["model"]["obs_in.0.weight"].shape[1] != OBS_DIM:
             raise ValueError("미로 관측 채널 수가 다른 체크포인트입니다. 기존 결과를 보존하려면 새 --out 을 사용하세요.")
-        if ck["model_config"] == mcfg.to_dict():
+        if bool(ck.get("train_config", {}).get("sequence_training", False)) != tc.sequence_training:
+            raise ValueError("학습 방식이 다른 체크포인트입니다. 새 --out 을 사용하세요.")
+        if MazeModelConfig(**ck["model_config"]).to_dict() == mcfg.to_dict():
             model.load_state_dict(ck["model"])
             opt.load_state_dict(ck["opt"])
             update, frames_seen, history = ck["update"], ck["frames"], ck["history"]
             print(f"[maze] 이어서 학습: update {update}, 경로 길이 {history['level']}", flush=True)
         else:
-            print("[maze] 체크포인트 설정이 달라 새로 시작", flush=True)
+            raise ValueError("모델 설정이 다른 체크포인트입니다. 새 --out 을 사용하세요.")
     with open(os.path.join(tc.out, "config.json"), "w") as f:
         json.dump({"train": dataclasses.asdict(tc), "model": mcfg.to_dict(), "maze": dataclasses.asdict(mc)}, f,
                   indent=1)
@@ -178,7 +217,7 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
     def baselines():
         key = str(history["level"])
         if key not in history["baselines"]:
-            history["baselines"][key] = {p: run_policy(None, level_cfg(), tc.eval_sessions, 777, p)
+            history["baselines"][key] = {p: run_policy(None, level_cfg(), tc.eval_sessions, tc.eval_seed, p)
                                          for p in ("random", "wall_follower")}
             for p, r in history["baselines"][key].items():
                 print(f"[maze] 기준 {p} (길이 {key}): 클리어 {r['clear']:.2f}  클리어 프레임 {r['clear_frames']:.0f}"
@@ -193,6 +232,9 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
     pool = []                              # 끝난 세션의 프레임 (G 포함)
     pool_n = 0
     ep_ret = np.zeros(N)
+    state = None
+    rollout_frames = 0
+    sample_gen = torch.Generator().manual_seed(tc.seed + 9000 + update)
 
     def save():
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "update": update, "frames": frames_seen,
@@ -204,7 +246,7 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
 
     def do_eval():
         r = {"update": update, "frames": frames_seen, "sessions": len(history["sessions"]),
-             **run_policy(model, level_cfg(), tc.eval_sessions, 777, top_p=tc.top_p)}
+             **run_policy(model, level_cfg(), tc.eval_sessions, tc.eval_seed, top_p=tc.top_p)}
         history["eval"].append(r)
         print(f"[eval] update {update}  길이 {r['path_len']}  클리어 {r['clear']:.2f}"
               f"  클리어 프레임 {r['clear_frames']:.0f}  보상 {r['return']:.2f}", flush=True)
@@ -218,15 +260,16 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
         # ---- 한 프레임 진행
         o, a = hist.tensors()
         with torch.no_grad():
-            logits, v, _ = model(o, a)
+            logits, v, _, state = model.step(o, a, state)
         dist = torch.distributions.Categorical(logits=logits)
-        keys = dist.sample()
+        keys = torch.multinomial(dist.probs, 1, generator=sample_gen).squeeze(1) if tc.sequence_training else dist.sample()
         logp = dist.log_prob(keys).numpy()
         kn = keys.numpy()
         r = env.step(kn)
         done = env.done.copy()
         nxt = env.obs()
         frames_seen += N
+        rollout_frames += N
         ep_ret += r
         vn = v.numpy()
         for i in range(N):
@@ -245,8 +288,12 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
             episodes[i] = []
             ep_ret[i] = 0
         hist.push(nxt, kn, done)
-        if pool_n < tc.batch:
+        state = model.reset_state(state, torch.from_numpy(done))
+        if (rollout_frames if tc.sequence_training else pool_n) < tc.batch:
             continue
+        if not pool:
+            raise ValueError("완료 세션이 없습니다. 고정 rollout batch 를 늘리세요.")
+        lengths = [len(ep) for ep, _ in pool]
         # ---- PPO 갱신
         steps = [s for ep, _ in pool for s in ep]
         bo = torch.from_numpy(np.stack([s[0] for s in steps]))
@@ -258,16 +305,32 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
         bvalid = torch.tensor([s[7] for s in steps], dtype=torch.float32)
         bret = torch.from_numpy(np.concatenate([G for _, G in pool]))
         adv = bret - bv
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        adv = (adv - adv.mean()) / (adv.std(unbiased=adv.numel() > 1) + 1e-8)
         M = len(steps)
         pool, pool_n = [], 0
+        replay_error = None
+        if tc.sequence_training and update < 2:
+            # 처음 두 갱신 전, 수집한 정책과 순서 재현의 행동 로그 확률이 일치하는지 검사.
+            with torch.no_grad():
+                replay_error = 0.0
+                for padded in episode_batches(lengths, tc.minibatch, shuffle=False):
+                    idx, lg, _, _ = ordered_forward(model, bo, ba, padded)
+                    lp = F.log_softmax(lg, -1).gather(1, bk[idx, None]).squeeze(1)
+                    replay_error = max(replay_error, (lp - blogp[idx]).abs().max().item())
+                if replay_error > 1e-4:
+                    raise RuntimeError(f"rollout/replay 불일치: {replay_error:.6g}")
+                print(f"[maze] rollout/replay 최대 로그확률 오차 {replay_error:.6g}", flush=True)
         model.train()
         st = {"pi": 0.0, "v": 0.0, "view": 0.0, "ent": 0.0, "kl": 0.0, "n": 0}
         for _ in range(tc.epochs):
-            perm = torch.randperm(M)
-            for s in range(0, M, tc.minibatch):
-                idx = perm[s:s + tc.minibatch]
-                lg, val, h = model(bo[idx], ba[idx])
+            batches = (episode_batches(lengths, tc.minibatch) if tc.sequence_training
+                       else torch.randperm(M).split(tc.minibatch))
+            for batch_idx in batches:
+                if tc.sequence_training:
+                    idx, lg, val, h = ordered_forward(model, bo, ba, batch_idx)
+                else:
+                    idx = batch_idx
+                    lg, val, h = model(bo[idx], ba[idx])
                 lp_all = F.log_softmax(lg, -1)
                 lp = lp_all.gather(1, bk[idx, None]).squeeze(1)
                 ratio = (lp - blogp[idx]).exp()
@@ -307,6 +370,18 @@ def train(tc: TrainConfig, mcfg: MazeModelConfig, mc: MazeConfig) -> dict:
             cl = [s for s in recent if s["clear"]]
             rec.update(clear=len(cl) / len(recent), ret=float(np.mean([s["return"] for s in recent])),
                        clear_frames=float(np.mean([s["frames"] for s in cl])) if cl else float("nan"))
+        if tc.sequence_training:
+            rec["rollout_frames"] = rollout_frames
+            rec["discarded_frames"] = rollout_frames - M
+            if replay_error is not None:
+                rec["replay_error"] = replay_error
+            # 미완료 기록을 다음 정책의 세션/기억과 섞지 않는다.
+            env.reset(np.ones(N, bool))
+            hist.reset(np.ones(N, bool), env.obs())
+            episodes = [[] for _ in range(N)]
+            ep_ret.fill(0)
+            state = None
+        rollout_frames = 0
         history["train"].append(rec)
         print(f"[maze] update {update}  길이 {rec['level']}  세션 {rec['sessions']}"
               f"  클리어 {rec.get('clear', float('nan')):.2f}  클리어 프레임 {rec.get('clear_frames', float('nan')):.0f}"

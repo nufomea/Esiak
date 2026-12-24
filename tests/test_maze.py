@@ -120,3 +120,48 @@ def test_old_maze_checkpoint_preserved(tmp_path):
     with pytest.raises(ValueError, match="관측 채널"):
         train(TrainConfig(out=str(tmp_path)), mc, MazeConfig())
     assert ckpt.read_bytes() == old
+
+
+def test_anp_replay_and_reset():
+    torch.manual_seed(5)
+    model = MazeNet(MazeModelConfig(d_model=16, n_layers=1, n_heads=2, memory_dim=8, memory_mode="anp"))
+    # 정책 초기값 0 상태만 비교하면 재현 오류를 검출하지 못한다.
+    torch.nn.init.normal_(model.policy.weight)
+    o = torch.rand(2, 6, 16, OBS_DIM)
+    a = torch.rand(2, 6, 16, ACT_DIM)
+    valid = torch.arange(6)[None, :] < torch.tensor([6, 4])[:, None]
+    state = None
+    logits, values = [], []
+    for i in range(6):
+        lg, v, _, state = model.step(o[:, i], a[:, i], state)
+        logits.append(lg)
+        values.append(v)
+    replay_lg, replay_v, _ = model.replay(o, a, valid)
+    torch.testing.assert_close(replay_lg, torch.stack(logits, 1)[valid], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(replay_v, torch.stack(values, 1)[valid], atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(state[0], model.memory.M0)
+    reset = model.reset_state(state, torch.tensor([True, False]))
+    torch.testing.assert_close(reset[0], model.memory.M0)
+    torch.testing.assert_close(reset[1], state[1])
+    fresh, *_ = model.step(o[:1, 0], a[:1, 0])
+    reset_lg, *_ = model.step(o[:, 0], a[:, 0], reset)
+    torch.testing.assert_close(fresh[0], reset_lg[0])
+    (replay_v.square().mean() + replay_lg.square().mean()).backward()
+    assert model.memory.eta.weight.grad.abs().sum() > 0  # 시간 순서의 기록 연산까지 역전파
+    frozen = MazeNet(MazeModelConfig(d_model=16, n_layers=1, n_heads=2, memory_dim=8, memory_mode="frozen"))
+    _, _, _, fstate = frozen.step(o[:, 0], a[:, 0])
+    torch.testing.assert_close(fstate, frozen.memory.M0.expand_as(fstate))
+
+
+def test_fixed_rollout_comparison(tmp_path):
+    frames = []
+    for mode in ("none", "anp"):
+        tc = TrainConfig(out=str(tmp_path / mode), n_envs=2, batch=48, minibatch=24, epochs=1,
+                         updates=2, eval_every=1, eval_sessions=2, video_sessions=0,
+                         sequence_training=True, curriculum=False, threads=1)
+        hist = train(tc, MazeModelConfig(d_model=16, n_layers=1, n_heads=2, memory_dim=8, memory_mode=mode),
+                     MazeConfig(path_len=4))
+        assert all(r["rollout_frames"] == r["batch"] + r["discarded_frames"] == 48 for r in hist["train"])
+        assert all(r["replay_error"] < 1e-4 for r in hist["train"])
+        frames.append(hist["train"][-1]["frames"])
+    assert frames == [96, 96]
